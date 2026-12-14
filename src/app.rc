@@ -1,0 +1,31 @@
+#include <winver.h>
+#include "app_identity.h"
+
+1 24 REDOVERDRIVE_MANIFEST
+101 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION REDOVERDRIVE_FILE_VERSION
+PRODUCTVERSION REDOVERDRIVE_FILE_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", REDOVERDRIVE_NAME "\0"
+            VALUE "FileVersion", REDOVERDRIVE_FILE_VERSION_STRING "\0"
+            VALUE "OriginalFilename", REDOVERDRIVE_EXE_NAME "\0"
+            VALUE "ProductName", REDOVERDRIVE_NAME "\0"
+            VALUE "ProductVersion", REDOVERDRIVE_VERSION "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

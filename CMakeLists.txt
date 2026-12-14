@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.24)
+project(RedOverDrive VERSION 0.1 LANGUAGES CXX RC)
+
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Use the MSVC x64 toolchain.")
+endif()
+
+set(ADLX_SDK_ROOT "" CACHE PATH "Path to AMD's ADLX repository (v2.0)")
+if(NOT EXISTS "${ADLX_SDK_ROOT}/SDK/Include/ADLX.h")
+    message(FATAL_ERROR "Set ADLX_SDK_ROOT to a local AMD ADLX v2.0 SDK checkout. See README.md.")
+endif()
+
+set(APP_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+# The manifest and version resource require four numeric components.
+set(APP_WINDOWS_VERSION "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
+foreach(part PATCH TWEAK)
+    if(PROJECT_VERSION_${part} STREQUAL "")
+        string(APPEND APP_WINDOWS_VERSION ".0")
+    else()
+        string(APPEND APP_WINDOWS_VERSION ".${PROJECT_VERSION_${part}}")
+    endif()
+endforeach()
+string(REPLACE "." "," APP_WINDOWS_VERSION_NUMERIC "${APP_WINDOWS_VERSION}")
+configure_file(src/app_identity.h.in "${APP_RESOURCE_DIR}/app_identity.h" @ONLY)
+configure_file(src/app.manifest.in "${APP_RESOURCE_DIR}/app.manifest" @ONLY)
+
+add_executable(RedOverDrive WIN32
+    src/main.cpp src/ui.cpp src/icons.cpp src/pages.cpp src/gaming.cpp src/driver.cpp src/storage.cpp src/app.rc)
+target_include_directories(RedOverDrive PRIVATE "${APP_RESOURCE_DIR}")
+target_include_directories(RedOverDrive SYSTEM PRIVATE "${ADLX_SDK_ROOT}/SDK/Include")
+target_compile_features(RedOverDrive PRIVATE cxx_std_20)
+target_compile_definitions(RedOverDrive PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+    UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_compile_options(RedOverDrive PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /EHsc /permissive->)
+target_link_libraries(RedOverDrive PRIVATE comctl32 dwmapi shell32 ole32 advapi32 gdiplus uxtheme)
+target_link_options(RedOverDrive PRIVATE /MANIFEST:NO)
+set_target_properties(RedOverDrive PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(RedOverDriveChecks tests/checks.cpp src/storage.cpp)
+    target_include_directories(RedOverDriveChecks PRIVATE "${APP_RESOURCE_DIR}")
+    target_compile_features(RedOverDriveChecks PRIVATE cxx_std_20)
+    target_compile_definitions(RedOverDriveChecks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_compile_options(RedOverDriveChecks PRIVATE /W4 /utf-8 /EHsc /permissive-)
+    target_link_libraries(RedOverDriveChecks PRIVATE shell32 ole32 advapi32)
+    set_target_properties(RedOverDriveChecks PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_test(NAME ProfilesAndTransactions COMMAND RedOverDriveChecks)
+
+    add_executable(RedOverDriveHardwareChecks EXCLUDE_FROM_ALL tests/live_hardware.cpp src/driver.cpp src/storage.cpp)
+    target_include_directories(RedOverDriveHardwareChecks PRIVATE "${APP_RESOURCE_DIR}")
+    target_include_directories(RedOverDriveHardwareChecks SYSTEM PRIVATE "${ADLX_SDK_ROOT}/SDK/Include")
+    target_compile_features(RedOverDriveHardwareChecks PRIVATE cxx_std_20)
+    target_compile_definitions(RedOverDriveHardwareChecks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_compile_options(RedOverDriveHardwareChecks PRIVATE /W4 /utf-8 /EHsc /permissive-)
+    target_link_libraries(RedOverDriveHardwareChecks PRIVATE shell32 ole32 advapi32)
+endif()
+
+install(TARGETS RedOverDrive RUNTIME DESTINATION .)
+install(FILES README.md RELEASE_NOTES.md DESTINATION .)
+install(DIRECTORY docs/screenshots DESTINATION docs FILES_MATCHING PATTERN "*.png")
+
+set(CPACK_GENERATOR ZIP)
+set(CPACK_PACKAGE_NAME "${PROJECT_NAME}")
+set(CPACK_PACKAGE_FILE_NAME "${PROJECT_NAME}-${PROJECT_VERSION}-win-x64")
+set(CPACK_PACKAGE_CHECKSUM SHA256)
+include(CPack)

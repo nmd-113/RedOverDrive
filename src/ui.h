@@ -1,0 +1,266 @@
+#pragma once
+
+#include "driver.h"
+#include "storage.h"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <variant>
+
+namespace at {
+
+constexpr UINT workerMessage = WM_APP + 1;
+constexpr UINT monitorTimer = 1;
+constexpr UINT hardwareRefreshTimer = 2;
+enum class Page { home, gaming, performance, smart, settings };
+enum class Face { body, secondary, label, title, section, metric, brand };
+enum class Style { normal, list, accent, nav, selected, tab, activeTab, toggle, toggleOn, iconButton, includeValue, clearValue };
+enum class Glyph {
+    none, home, gamepad, gauge, chip, sliders, chevronDown,
+    refresh, play, plus, minus, close, check, search, folder, monitor, copy, trash, importFile, exportFile
+};
+
+struct Color {
+    static constexpr COLORREF background = RGB(17, 18, 22);
+    static constexpr COLORREF sidebar = RGB(23, 24, 29);
+    static constexpr COLORREF panel = RGB(27, 28, 34);
+    static constexpr COLORREF raised = RGB(34, 36, 44);
+    static constexpr COLORREF line = RGB(49, 51, 60);
+    static constexpr COLORREF text = RGB(244, 244, 247);
+    static constexpr COLORREF muted = RGB(169, 172, 183);
+    static constexpr COLORREF subtle = RGB(132, 138, 152);
+    static constexpr COLORREF accent = RGB(250, 96, 87);
+    static constexpr COLORREF fill = RGB(70, 37, 42);
+    static constexpr COLORREF green = RGB(126, 201, 168);
+};
+
+struct Canvas {
+    HDC dc{};
+    UINT dpi{96};
+    int scale(int value) const { return MulDiv(value, dpi, 96); }
+    RECT rect(int x, int y, int w, int h) const;
+    void box(int x, int y, int w, int h, COLORREF fill) const;
+    void panel(int x, int y, int w, int h, COLORREF fill = Color::panel, COLORREF border = Color::line, int radius = 12) const;
+    void line(int x1, int y1, int x2, int y2, COLORREF color, int weight = 1) const;
+    void circle(int x, int y, int diameter, COLORREF fill) const;
+    void text(std::wstring_view value, int x, int y, int w, int h, Face face = Face::body,
+              COLORREF color = Color::text, UINT align = DT_LEFT) const;
+    void paragraph(std::wstring_view value, int x, int y, int w, int h, Face face, COLORREF color,
+                   bool centerVertically = false) const;
+    void icon(Glyph glyph, int x, int y, int size, COLORREF color) const;
+    const std::array<HFONT, 7>* fonts{};
+};
+
+using WorkerResult = std::variant<Snapshot, Metrics, Operation, std::vector<Game>>;
+
+class Worker {
+public:
+    using Task = std::function<WorkerResult(Driver&)>;
+    using Callback = std::function<void(WorkerResult)>;
+    Worker(HWND receiver, bool disabled, fs::path data);
+    ~Worker();
+    void run(Task task, Callback callback);
+    void dispatch();
+private:
+    void loop(bool disabled, const fs::path& data);
+    HWND receiver_{};
+    std::mutex mutex_;
+    std::condition_variable signal_;
+    std::deque<std::pair<Task, Callback>> jobs_;
+    std::deque<std::pair<WorkerResult, Callback>> ready_;
+    bool stop_{};
+    std::thread thread_;
+};
+
+class App {
+public:
+    App(HINSTANCE instance, bool disabled, fs::path data);
+    ~App();
+    int show(int command);
+    static LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM w, LPARAM l);
+    static LRESULT CALLBACK contentProc(HWND window, UINT msg, WPARAM w, LPARAM l);
+private:
+    struct Control {
+        HWND hwnd{};
+        std::function<void()> action;
+        std::optional<std::wstring> originalText;
+        RECT bounds{};
+        Style style{};
+        bool seen{};
+        Glyph glyph{};
+    };
+    struct GameId {
+        std::wstring target;
+        bool steam{};
+    };
+    enum class DisplayEdit { none, settings, gamma };
+    enum class DisplaySection { controls, resolutions };
+    static constexpr std::wstring_view gameGraphicsPrefix = L"game-gfx/";
+    static constexpr auto graphicsDraftMode = L"game-gfx-mode";
+    static constexpr int presetActionSize = 32, presetActionInset = 16, presetActionColumn = presetActionSize + 12;
+    void setup();
+    void fonts();
+    void windowIcons();
+    void render(HWND window, bool shell);
+    void drawShell(const Canvas* canvas);
+    void drawEditBar(const Canvas* canvas);
+    void updateEditBar();
+    bool hasEditBar() const;
+    bool canSubmitEdits() const;
+    void layout(const Canvas* canvas);
+    void sync(bool shell = true, bool scrollingList = false);
+    void moveScroll(int value);
+    void scroll(int value);
+    void wheelScroll(int delta);
+    void drawScrollFrame();
+    void scheduleScrollFrame(std::chrono::steady_clock::time_point frameStart);
+    void stopScrollAnimation();
+    int scrollLimit() const { return std::max(0, totalHeight_ - viewportHeight_); }
+    int listScrollStart() const { return scroll_ / 96 * 96; }
+    int thumbSize() const;
+    int thumbY() const;
+    void dragScrollbar(int y);
+    void notify(std::wstring message);
+    void drawButton(DRAWITEMSTRUCT& item);
+    void drawMenuItem(const DRAWITEMSTRUCT& item);
+    void measureMenuItem(MEASUREITEMSTRUCT& item) const;
+    LRESULT drawTrackbar(NMHDR& item);
+    static LRESULT CALLBACK editProc(HWND window, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data);
+    void command(HWND sender, int code);
+    void button(std::wstring key, std::wstring label, int x, int y, int w, int h,
+                std::function<void()> action, Style style = Style::normal, bool enabled = true, Glyph glyph = Glyph::none);
+    void setButtonTooltip(HWND button, bool add) const;
+    HWND edit(std::wstring key, std::wstring accessibleLabel, std::wstring value, int x, int y, int w,
+              std::optional<std::wstring> originalText = {}, bool enabled = true);
+    void slider(const Field& field, const std::wstring& key, const std::wstring& value, std::optional<int> original,
+                int x, int y, int w, bool enabled);
+    HWND control(std::wstring key, const wchar_t* type, DWORD style, int x, int y, int w, int h);
+    void choose(HWND anchor, const std::vector<std::wstring>& items, int current, std::function<void(size_t)> change);
+    void navigate(Page page, int tab = 0, DisplaySection section = DisplaySection::controls);
+    bool leaveDraft();
+    void refresh(bool reconnect = false, std::wstring gpu = {}, std::wstring display = {}, bool automatic = false);
+    bool hardwareRefreshReady() const;
+    void updateHardwareRefreshTimer();
+    void refreshAfterHardwareChange();
+    void measure();
+    void updateTimer();
+    void accept(Snapshot snapshot, bool keepDraft = false);
+    void work(Worker::Task task, std::function<void(const Operation&)> onComplete = {}, DisplayEdit displayEdit = DisplayEdit::none);
+    void apply();
+    void preset(int value);
+    std::vector<std::pair<std::wstring, std::map<std::wstring, std::wstring>>> graphicsProfiles() const;
+    void stageProfile(const fs::path& file);
+    void exportProfile();
+    void exportMetrics();
+    void discard();
+
+    void discoverGames();
+    void addGame();
+    std::optional<size_t> findGame(const GameId& id) const;
+    void showGameProfile(GameId id);
+    void launchGame(const GameId& id);
+    void saveGame(const GameId& id);
+    void removeGame(const GameId& id);
+    void stageGameGraphics(const GameId& id);
+    void captureGameGraphics(const GameId& id);
+    void changeGameExecutable(const GameId& id);
+    void copyGamePath(const std::wstring& path);
+    static bool canEditGameGraphics(const Field& field);
+    void updateGameGraphicsActions();
+    static std::wstring gameValueActionLabel(std::wstring_view field, bool included);
+    void updateGameValueButton(const std::wstring& key, std::wstring_view field, bool included);
+    std::optional<GameGraphicsProfile> gameGraphicsBase(const Game& game) const;
+    int gameProfile(const Canvas* canvas, const Game& game, int y, int width);
+    void savePreferences(bool reset = false);
+    void saveWindowState();
+    void openPath(const fs::path& path);
+    void settingRow(const Canvas* canvas, const Field& field, int x, int y, int w,
+                    const std::map<std::wstring, int>* profile);
+    int fieldRows(const Canvas* canvas, Group group, int y, int width, const std::map<std::wstring, int>* profile = nullptr);
+    int title(const Canvas* c, std::wstring_view name, int width);
+    int tabs(const Canvas* c, const std::vector<std::wstring>& labels, int y, int width);
+    int home(const Canvas* c, int w);
+    int gaming(const Canvas* c, int w);
+    int performance(const Canvas* c, int w);
+    int smart(const Canvas* c, int w);
+    int settings(const Canvas* c, int w);
+    void displaySelector(const Display* display, int x, int y);
+    int displayResolutions(const Canvas* c, int y, int w);
+    int displayGamma(const Canvas* c, int y, int w);
+    std::optional<CustomResolution> customResolutionDraft() const;
+    void addCustomResolution();
+    void removeCustomResolution(const CustomResolution& mode);
+    void applyDisplayGamma();
+    void undoDisplayGamma();
+    bool canApplyDisplayGamma() const;
+    bool canUndoDisplayGamma() const;
+    int metricCards(const Canvas* c, const std::vector<Metric>& keys, int x, int y, int w);
+    void plot(const Canvas* c, Metric id, int x, int y, int w, int h);
+    void fanPlot(const Canvas* c, int x, int y, int w, int h);
+    std::optional<fs::path> fileDialog(bool save, const wchar_t* title, const wchar_t* extension, const wchar_t* filter,
+                                       const wchar_t* suggestedName = nullptr);
+    std::wstring input(std::wstring_view key) const;
+    const Field* inactiveDependency(const Field& field, const std::map<std::wstring, int>* profile = nullptr) const;
+    static std::wstring dependencyHint(const Field& field, const Field& parent);
+    bool validEdits(Edits& edits, std::wstring& reason) const;
+    const Device* device() const;
+    const Display* display() const;
+    bool tuningPage() const { return page_ == Page::performance && tab_ == 1; }
+    bool displayPage() const { return page_ == Page::settings && tab_ == 1; }
+    bool resolutionsPage() const { return displayPage() && displaySection_ == DisplaySection::resolutions; }
+    bool gameProfilePage() const { return page_ == Page::gaming && tab_ == 2 && selectedGame_.has_value(); }
+    bool telemetryPage() const { return (page_ == Page::home && prefs_.monitorHome) ||
+                                      (page_ == Page::performance && tab_ == 0); }
+    bool telemetryActive() const;
+    fs::path localFile(const wchar_t* name) const { return local_.empty() ? fs::path{} : local_ / name; }
+    int px(int logical) const { return MulDiv(logical, dpi_, 96); }
+    int dp(int pixel) const { return MulDiv(pixel, 96, dpi_); }
+
+    HINSTANCE instance_{};
+    ULONG_PTR drawingToken_{};
+    HWND hwnd_{}, viewport_{}, tooltip_{};
+    HICON windowIcon_{}, captionIcon_{};
+    HANDLE scrollTimer_{};
+    UINT dpi_{96};
+    int scroll_{}, totalHeight_{}, viewportHeight_{}, layoutWidth_{}, scrollDrag_{-1}, scrollFrom_{};
+    double scrollTarget_{};
+    bool scrollFramePending_{};
+    bool keyboardFocus_{};
+    std::chrono::steady_clock::time_point scrollStarted_{};
+    std::chrono::microseconds scrollInterval_{};
+    bool shellLayout_{}, building_{}, settingText_{}, disabled_{}, busy_{}, samplePending_{}, searchingGames_{},
+         scanned_{}, preferencesUnreadable_{}, libraryUnreadable_{}, metricsWarning_{}, lastMaximized_{};
+    bool hardwareRefreshPending_{}, hardwareRefreshArmed_{}, choosing_{};
+    std::optional<GameId> selectedGame_;
+    struct GammaUndo {
+        std::wstring display, identity;
+        DisplayGamma original, applied;
+    };
+    std::optional<GammaUndo> gammaUndo_;
+    Page page_{Page::home};
+    int tab_{};
+    DisplaySection displaySection_{DisplaySection::controls};
+    std::unique_ptr<Worker> worker_;
+    std::array<HFONT, 7> fonts_{};
+    HBRUSH editBackground_{};
+    std::map<std::wstring, Control> controls_;
+    std::map<std::wstring, std::wstring> draft_;
+    Snapshot snapshot_;
+    Metrics metrics_;
+    std::deque<Metrics> history_;
+    std::wstring notice_, gameSearch_;
+    fs::path local_;
+    Preferences prefs_;
+    std::vector<Game> games_;
+};
+
+int probe(const fs::path& file, bool disabled);
+
+} // namespace at

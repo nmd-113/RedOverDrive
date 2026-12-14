@@ -1,0 +1,19 @@
+#pragma once
+
+#define REDOVERDRIVE_NAME "@PROJECT_NAME@"
+#define REDOVERDRIVE_NAME_W L"@PROJECT_NAME@"
+#define REDOVERDRIVE_VERSION "@PROJECT_VERSION@"
+#define REDOVERDRIVE_VERSION_W L"@PROJECT_VERSION@"
+#define REDOVERDRIVE_FILE_VERSION @APP_WINDOWS_VERSION_NUMERIC@
+#define REDOVERDRIVE_FILE_VERSION_STRING "@APP_WINDOWS_VERSION@"
+#define REDOVERDRIVE_EXE_NAME "@PROJECT_NAME@.exe"
+#define REDOVERDRIVE_MANIFEST "@APP_RESOURCE_DIR@/app.manifest"
+
+#ifdef __cplusplus
+namespace at {
+
+inline constexpr wchar_t appName[] = REDOVERDRIVE_NAME_W;
+inline constexpr wchar_t mainWindowClass[] = REDOVERDRIVE_NAME_W L".Main";
+
+} // namespace at
+#endif
