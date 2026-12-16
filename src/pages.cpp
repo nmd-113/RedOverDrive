@@ -366,6 +366,18 @@ int App::graphicsRows(const Canvas* c, int y, int w, const std::map<std::wstring
         if (c) c->text(L"Graphics options", margin, y, w - 158, 33, Face::section);
         y = settingRows(c, rows.first(basicCount), y + 39, w, profile);
     }
+    if (!profile) {
+        const auto warning = chillFrameLimitWarning(snapshot_);
+        if (!warning.empty()) {
+            if (c) {
+                c->panel(margin, y, w, 62);
+                c->text(warning, margin + 17, y + 7, w - 34, 24, Face::secondary, Color::muted);
+                c->text(L"Review Frame Rate Target Control in Advanced graphics.", margin + 17, y + 31,
+                        w - 34, 24, Face::secondary, Color::subtle);
+            }
+            y += 77;
+        }
+    }
     if (advanced == rows.end()) return y;
     if (basicCount) button(L"graphics-advanced-link", L"Advanced Settings", margin + w - 152, top, 152, 33,
         [this, target = y] { jumpToSection(target); }, Style::normal);

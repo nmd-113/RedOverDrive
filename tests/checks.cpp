@@ -25,6 +25,33 @@ bool writeText(const at::fs::path& target, std::wstring_view text) {
     return out.good();
 }
 
+bool chillFrameLimitChecks() {
+    using namespace at;
+    Snapshot state;
+    state.fields = {
+        {L"chill", L"", L"", Group::graphics, {0, 1, 1}, 1},
+        {L"chill-min", L"", L"", Group::graphics, {30, 300, 1}, 40},
+        {L"chill-max", L"", L"", Group::graphics, {30, 300, 1}, 60},
+        {L"frame-limit", L"", L"", Group::graphics, {0, 1, 1}, 1},
+        {L"frame-limit-fps", L"", L"", Group::graphics, {30, 300, 1}, 40}
+    };
+    bool passed = check(chillFrameLimitWarning(state).find(L"minimum") != std::wstring::npos,
+        "FRTC at Chill minimum was not diagnosed");
+    state.fields[4].value = 50;
+    passed &= check(chillFrameLimitWarning(state).find(L"maximum") != std::wstring::npos,
+        "FRTC below Chill maximum was not diagnosed");
+    state.fields[4].value = 60;
+    passed &= check(chillFrameLimitWarning(state).empty(), "FRTC at Chill maximum produced a false warning");
+    state.fields[4].value.reset();
+    passed &= check(!chillFrameLimitWarning(state).empty(), "Unreadable active FRTC was not diagnosed");
+    state.fields[3].value = 0;
+    passed &= check(chillFrameLimitWarning(state).empty(), "Disabled FRTC produced a false warning");
+    state.fields[3].value = 1;
+    state.fields[0].value = 0;
+    passed &= check(chillFrameLimitWarning(state).empty(), "Disabled Chill produced a false warning");
+    return passed;
+}
+
 bool autoTuningChecks() {
     using namespace at;
     using namespace std::chrono_literals;
@@ -559,9 +586,10 @@ int main() {
     const bool displayColor = displayColorChecks();
     const bool launchers = launcherChecks(scratch);
     const bool autoTuning = autoTuningChecks();
+    const bool chill = chillFrameLimitChecks();
     for (const auto* name : {L"sample.atprofile", L"sample.atprofile.pending-1.atprofile", L"prefs", L"games",
                            L"metrics.csv", L"display.atsettings"})
         at::fs::remove(scratch / name);
     at::fs::remove(scratch);
-    return profiles && transactions && backups && displayColor && launchers && autoTuning ? 0 : 1;
+    return profiles && transactions && backups && displayColor && launchers && autoTuning && chill ? 0 : 1;
 }

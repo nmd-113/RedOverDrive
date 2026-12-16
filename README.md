@@ -44,6 +44,14 @@ If the configured process is unavailable or does not start within two minutes, u
 
 **Scan Games** reads local installation records and adds new games while preserving existing profiles. If a previously discovered Epic or GOG executable is missing after a move, a rescan can update its path using the store's game ID. Review the restoration option again after moving a game or copying your portable `Data` folder to a PC with different installation paths. The automatic scan preference continues to scan Steam when you open the library.
 
+### Troubleshoot Radeon Chill
+
+Chill minimum and maximum are GPU-wide AMD driver settings, not a guarantee of effective FPS in a game. The driver determines how movement affects the frame rate. RedOverDrive warns if the active Frame Rate Target Control (FRTC) may limit Chill's range; it does not silently disable FRTC. An AMD application profile, in-game limiter, or frame generation may also affect the observed FPS.
+
+For a 40–60 FPS range that remains at 40 (or approximately 80 with 2x in-game frame generation), refresh Global Graphics to confirm both values, check FRTC, and compare the same scene with frame generation off and on. Where AMD Software is available, compare the identical global settings and check its game-specific profile.
+
+The optional live hardware checker accepts `chill-range` to exercise 40–60, 60–60, 40–120 and 100–120 FPS transitions with fresh driver reads, then restore and verify the original settings. Run it only on an idle, supported test system with Chill already enabled, in an isolated directory. It verifies configuration persistence, not in-game dynamic FPS.
+
 ### Reset the shader cache
 
 In **Gaming → Global Graphics**, select **Reset Shader Cache** and confirm the selected GPU. This clears the AMD driver's stored shaders for the selected GPU. Games rebuild shaders as needed and may load more slowly or stutter during that time. The button is disabled if the driver cannot confirm support. [AMD shader cache documentation](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/3d-graphics/iadlx3dresetshadercache/)
