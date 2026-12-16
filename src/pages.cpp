@@ -260,7 +260,12 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
                 c->text(L"Status only", x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
                 c->text(enabled ? L"On" : L"Off", x + w - 88, y + 12, 70, 33, Face::secondary, Color::muted, DT_RIGHT);
             } else {
-                c->text(dependency ? requirement : profile ? presetHint : field.systemWide ? L"Applies to all GPUs" : L"",
+                const wchar_t* scope = field.systemWide ? L"Applies to all GPUs" : L"";
+                if (field.key == L"freesync") {
+                    scope = pending ? (*field.value ? L"Pending · driver reports On" : L"Pending · driver reports Off") :
+                                      L"AMD driver setting for this display";
+                }
+                c->text(dependency ? requirement : profile ? presetHint : scope,
                         x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
                 c->text(enabled ? L"On" : L"Off", x + w - 124, y + 12, 53, 33, Face::secondary, pending ? Color::accent : Color::muted, DT_RIGHT);
             }

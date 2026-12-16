@@ -19,6 +19,12 @@ bool check(bool expression, const char* message) {
     return expression;
 }
 
+bool writeText(const at::fs::path& target, std::wstring_view text) {
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(text.data()), static_cast<std::streamsize>(text.size() * sizeof(wchar_t)));
+    return out.good();
+}
+
 bool autoTuningChecks() {
     using namespace at;
     using namespace std::chrono_literals;
@@ -102,11 +108,6 @@ bool profileChecks(const at::fs::path& dir) {
     passed &= check(invalid(L"\uFEFFAT-PROFILE-1\nGPU 0 0\nextra\n"), "Trailing text was accepted");
     passed &= check(invalid(L"\uFEFFAT-PROFILE-1\nGPU 1 0\ncore 9999999999999999\n"), "Overflowing value was accepted");
 
-    const auto writeText = [](const at::fs::path& target, std::wstring_view text) {
-        std::ofstream out(target, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(text.data()), static_cast<std::streamsize>(text.size() * sizeof(wchar_t)));
-        return out.good();
-    };
     const auto localAppData = dir / L"local-app-data";
     const auto legacyData = localAppData / L"AdrenalinTuner";
     const auto rdnaData = localAppData / L"RDNATuner";
@@ -497,12 +498,49 @@ bool launcherChecks(const at::fs::path& dir) {
             loaded[0].graphics == library[0].graphics && loaded[1].source == GameSource::gog &&
             loaded[1].storeId == gog->storeId && loaded[1].arguments == L"--custom", "New launcher library format did not round-trip");
         library[0].restoreGraphicsOnExit = true;
-        passed &= check(!writeLibrary(file, library), "Epic launcher exit would trigger restore");
+        const auto gameProcess = (install / L"Game Process.exe").wstring();
+        Game steam{L"Steam Test", L"1234", L"", 0, true};
+        steam.restoreGraphicsOnExit = true;
+        passed &= check(!writeLibrary(file, {steam}), "Steam tracking was accepted without a game executable");
+        steam.trackedExecutable = gameProcess;
+        const auto savedTracking = writeLibrary(file, {library[0], steam, library[1]});
+        const auto loadedTracking = readLibrary(file);
+        passed &= check(savedTracking && loadedTracking.size() == 3 &&
+            loadedTracking[0].restoreGraphicsOnExit && loadedTracking[0].restoreExecutable() == library[0].target &&
+            loadedTracking[1].restoreGraphicsOnExit && loadedTracking[1].restoreExecutable() == gameProcess &&
+            loadedTracking[1].target == L"1234" && loadedTracking[2].source == GameSource::gog,
+            "Steam and Epic tracking preferences did not round-trip with the original launch targets");
+        library[0].trackedExecutable = gameProcess;
+        const auto savedOverride = writeLibrary(file, library);
+        const auto loadedOverride = readLibrary(file);
+        passed &= check(savedOverride && loadedOverride.size() == 2 &&
+            loadedOverride.front().restoreExecutable() == gameProcess, "Epic executable override did not round-trip");
+
+        steam.trackedExecutable = L"relative.exe";
+        passed &= check(!writeLibrary(file, {steam}), "Relative tracking executable was accepted");
+        library[1].trackedExecutable = gameProcess;
+        passed &= check(!writeLibrary(file, library), "GOG tracking override was accepted");
+        library[1].trackedExecutable.clear();
+        bool unreadable = false;
+        passed &= check(writeText(file, L"\uFEFFAT-GAMES-6\n1\n1 0 \"Steam\" \"1234\" \"\" \"\" 0 1 0 \"\" C:/Games/test.exe\n") &&
+            readLibrary(file, &unreadable).empty() && unreadable,
+            "An unquoted tracking path was accepted from the game library");
+
+        auto launcherPaths = library;
+        launcherPaths[0].trackedExecutable = launcherPaths[0].target;
+        fs::rename(epic.front().target, moved.target);
+        const auto keptOverride = mergeDiscoveredGames(library, {moved});
+        const auto clearedOverride = mergeDiscoveredGames(launcherPaths, {moved});
+        passed &= check(keptOverride.relocated == 1 && library.front().target == moved.target &&
+            !library.front().restoreGraphicsOnExit && library.front().trackedExecutable == gameProcess &&
+            clearedOverride.relocated == 1 && !launcherPaths.front().restoreGraphicsOnExit &&
+            launcherPaths.front().trackedExecutable.empty(), "Epic reinstall did not correctly disable and relink tracking");
         fs::remove(file);
     }
     for (const auto& entry : fs::directory_iterator(manifests)) fs::remove(entry.path());
     fs::remove(manifests);
     fs::remove(install / L"game.exe");
+    fs::remove(install / L"moved.exe");
     fs::remove(install / L"gog.exe");
     fs::remove(install / L"moved-gog.exe");
     fs::remove(install);

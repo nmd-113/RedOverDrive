@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Application, [Parameter(Mandatory)][string]$Output,
       [string]$Scenario = '*', [switch]$PixelTests, [switch]$SettingsEvents, [switch]$MultiGpuTests,
-      [switch]$ShaderCacheTests)
+      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests)
 $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force (Join-Path $Output ([guid]::NewGuid().ToString('N')))).FullName
 Add-Type -TypeDefinition @'
@@ -230,6 +230,156 @@ public static class TestGame {
 '@
 }
 function Quote-Field([string]$text) { '"' + $text.Replace('\','\\').Replace('"','\"') + '"' }
+if ($LauncherRestoreTests) {
+    if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
+        throw 'Launcher restore tests require the simulated-driver executable'
+    }
+    $launcherFixture = Join-Path $root 'TestLauncher.exe'
+    Add-Type -OutputAssembly $launcherFixture -OutputType WindowsApplication -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+
+public static class LauncherFixture {
+    private static bool WaitForFile(string path) {
+        Stopwatch timeout = Stopwatch.StartNew();
+        while (!File.Exists(path) && timeout.ElapsedMilliseconds < 25000) Thread.Sleep(20);
+        return File.Exists(path);
+    }
+    private static string Quote(string text) { return "\"" + text + "\""; }
+    public static void Main(string[] args) {
+        if (args.Length == 3 && args[0] == "game") {
+            File.WriteAllText(args[1], Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture));
+            WaitForFile(args[2]);
+            return;
+        }
+        if (args.Length != 1) return;
+        string data = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
+        string actualGame = File.ReadAllText(Path.Combine(data, "real-exe.txt"));
+        File.WriteAllText(Path.Combine(data, "launch-uri.txt"), args[0]);
+        File.WriteAllText(Path.Combine(data, "launcher-pid.txt"), Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture));
+        if (WaitForFile(Path.Combine(data, "start-game"))) {
+            using (Process child = Process.Start(new ProcessStartInfo(actualGame,
+                "game " + Quote(Path.Combine(data, "real-started")) + " " + Quote(Path.Combine(data, "exit-game"))) {
+                UseShellExecute = false
+            })) {
+                WaitForFile(Path.Combine(data, "exit-launcher"));
+            }
+        }
+    }
+}
+'@
+    function WaitForFixture([scriptblock]$ready, [string]$message, [int]$timeout = 7000) {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if (& $ready) { return }
+            Start-Sleep -Milliseconds 50
+        } while ($wait.ElapsedMilliseconds -lt $timeout)
+        throw $message
+    }
+    function LauncherRestore([bool]$steam) {
+        $name = if ($steam) { 'steam' } else { 'epic' }
+        if ($name -notlike $Scenario) { return }
+        $folder = (New-Item -ItemType Directory -Path (Join-Path $root $name)).FullName
+        $data = (New-Item -ItemType Directory -Path (Join-Path $folder 'Data')).FullName
+        $gameFolder = (New-Item -ItemType Directory -Path (Join-Path $folder 'Installed Game')).FullName
+        $decoyFolder = (New-Item -ItemType Directory -Path (Join-Path $folder 'Unrelated Game')).FullName
+        $app = Join-Path $folder 'RedOverDrive.exe'
+        $game = Join-Path $gameFolder 'Game.exe'
+        $decoy = Join-Path $decoyFolder 'Game.exe'
+        $trace = Join-Path $data 'writes.txt'
+        $library = Join-Path $data 'games.atdata'
+        Copy-Item -LiteralPath $Application -Destination $app
+        Copy-Item -LiteralPath $launcherFixture -Destination (Join-Path $folder 'TestLauncher.exe')
+        Copy-Item -LiteralPath $launcherFixture -Destination $game
+        Copy-Item -LiteralPath $launcherFixture -Destination $decoy
+        [IO.File]::WriteAllText((Join-Path $data 'real-exe.txt'), $game)
+        [IO.File]::WriteAllLines((Join-Path $data 'preferences.atdata'), @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
+        $preset = '"" "" 1 "fixture-model" "Fixture GPU" 1 aa-mode 1 1'
+        $row = if ($steam) {
+            '1 0 "Test game" "123456789" ' + $preset + ' 0 "" ' + (Quote-Field $game)
+        } else {
+            '0 0 "Test game" ' + (Quote-Field $game) + ' ' + $preset + ' 1 "namespace:item:game" ""'
+        }
+        [IO.File]::WriteAllLines($library, @('AT-GAMES-6','1',$row), [Text.Encoding]::Unicode)
+        $prior = $decoyProcess = $launcher = $null
+        $script:main = [IntPtr]::Zero
+        $script:p = Start-Process -FilePath $app -ArgumentList '--portable' -PassThru
+        try {
+            WaitForFixture {
+                $p.Refresh()
+                $script:main = $p.MainWindowHandle
+                $main -ne [IntPtr]::Zero
+            } "No window for $name"
+            if ($steam) {
+                $priorStarted = Join-Path $data 'prior-started'
+                $priorExit = Join-Path $data 'exit-prior'
+                $prior = Start-Process -FilePath $game -ArgumentList ('game "{0}" "{1}"' -f $priorStarted, $priorExit) -PassThru
+                WaitForFixture { Test-Path -LiteralPath $priorStarted } 'Pre-existing game process did not start'
+            }
+            Button 'Launch'
+            WaitForFixture {
+                (Test-Path -LiteralPath (Join-Path $data 'launcher-pid.txt')) -and
+                (Test-Path -LiteralPath (Join-Path $data 'launch-uri.txt'))
+            } "$name did not hand off to the launcher"
+            $launchPid = [int][IO.File]::ReadAllText((Join-Path $data 'launcher-pid.txt'))
+            $launcher = Get-Process -Id $launchPid
+            $expectedUri = if ($steam) { 'steam://rungameid/123456789' } else { 'com.epicgames.launcher://apps/namespace%3Aitem%3Agame?action=launch&silent=true' }
+            if ([IO.File]::ReadAllText((Join-Path $data 'launch-uri.txt')) -cne $expectedUri) {
+                throw "$name used an unexpected launch URI"
+            }
+            if ([IO.File]::ReadAllText($trace) -replace '\r?\n','|' -ne 'aa-mode 1|') {
+                throw "$name must apply its preset before launcher handoff"
+            }
+            if ($steam) {
+                $decoyStarted = Join-Path $data 'decoy-started'
+                $decoyExit = Join-Path $data 'exit-decoy'
+                $decoyProcess = Start-Process -FilePath $decoy -ArgumentList ('game "{0}" "{1}"' -f $decoyStarted, $decoyExit) -PassThru
+                WaitForFixture { Test-Path -LiteralPath $decoyStarted } 'Same-name process did not start'
+                Start-Sleep -Milliseconds 1600
+                [IO.File]::WriteAllText($priorExit, '')
+                [IO.File]::WriteAllText($decoyExit, '')
+                if (!$prior.WaitForExit(3000) -or !$decoyProcess.WaitForExit(3000)) { throw 'Fixture noise processes did not exit' }
+                Start-Sleep -Milliseconds 3400
+                if ([IO.File]::ReadAllText($trace) -replace '\r?\n','|' -ne 'aa-mode 1|') {
+                    throw "$name restored after an unrelated or previously running process exited"
+                }
+            }
+            [IO.File]::WriteAllText((Join-Path $data 'start-game'), '')
+            WaitForFixture { Test-Path -LiteralPath (Join-Path $data 'real-started') } "No real game process for $name"
+            Start-Sleep -Milliseconds 1600
+            if ([IO.File]::ReadAllText($trace) -replace '\r?\n','|' -ne 'aa-mode 1|') {
+                throw "$name restored while the game was running"
+            }
+            [IO.File]::WriteAllText((Join-Path $data 'exit-game'), '')
+            WaitForFixture {
+                ([IO.File]::ReadAllText($trace) -replace '\r?\n','|') -eq 'aa-mode 1|aa-mode 0|'
+            } "$name graphics were not restored after the real game process exited"
+            if ($launcher.HasExited -or $p.HasExited) { throw "$name restoration happened after a launcher or app exit" }
+            "PASS $name restores after the exact game executable exits with the launcher still open"
+        } finally {
+            foreach ($gate in @('exit-game','exit-launcher','exit-prior','exit-decoy')) {
+                [IO.File]::WriteAllText((Join-Path $data $gate), '')
+            }
+            if (!$p.HasExited) {
+                $keep = [UiCheck]::Button($main, 'Keep Current Graphics')
+                if ($keep -ne [IntPtr]::Zero) {
+                    $null = [UiCheck]::SendMessage($keep, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
+                }
+                $null = [UiCheck]::PostMessage($main,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+                if (!$p.WaitForExit(6000)) { Stop-Process -Id $p.Id }
+            }
+            foreach ($process in @($prior,$decoyProcess,$launcher)) {
+                if ($process -and !$process.HasExited -and !$process.WaitForExit(3000)) { Stop-Process -Id $process.Id }
+            }
+        }
+    }
+    LauncherRestore $true
+    LauncherRestore $false
+    return
+}
 function Smoke($name, $preset, [bool]$profileButton, $expectedTrace, [bool]$mustLaunch,
                [switch]$MissingExecutableAtLaunch, [switch]$RestoreAtExit, [switch]$Gog) {
     if ($PixelTests -or $SettingsEvents -or $MultiGpuTests -or $ShaderCacheTests -or $name -notlike $Scenario) { return }

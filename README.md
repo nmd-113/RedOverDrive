@@ -1,6 +1,6 @@
 # RedOverDrive
 
-RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. The [0.2 release](RELEASE_NOTES.md) adds AMD Auto Tuning, broader game discovery, safer display controls, and a reorganized settings layout.
+RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. The [0.3 release](RELEASE_NOTES.md) updates FreeSync application on extended HDMI displays and adds automatic graphics restoration for Steam and Epic games.
 
 ![RedOverDrive Home showing the selected Radeon GPU and live utilization, temperature, clock, and board power](docs/screenshots/home.png)
 
@@ -38,9 +38,11 @@ Open a game's **Profile**, edit the graphics settings or choose **Copy Current S
 
 Applied settings affect all games on the selected GPU. The game and Windows determine which GPU renders it. To change the Windows preference for a local executable, open **Windows Graphics Settings** from its profile. Use **Restore Previous Graphics** on the original adapter or **Keep Current Graphics** before applying another game preset. The recovery record is available while RedOverDrive is open. If launch fails immediately, RedOverDrive attempts to restore its verified changes. Steam handles the launch request independently after it accepts the handoff.
 
-For a game started by executable, enable **Restore graphics when this executable exits** in its profile and save. This follows the executable RedOverDrive starts. Steam and Epic Games hand off to their launchers and use manual restore. GOG starts the registered executable with its saved arguments. Use manual restore when that executable starts a separate game process. **Review Preset** stages supported settings in **Global Graphics** for manual Apply.
+To restore graphics automatically, open the game's **Game Details**, enable **Restore graphics when the game exits**, and save the profile. For Steam, first use **Choose Game Executable** to select the EXE that runs during gameplay. Epic defaults to the executable from its installation record. Choose a different EXE if the default starts a separate game process. Steam and Epic still launch through their clients. For a directly launched game, RedOverDrive follows the executable it starts. Keep RedOverDrive open until the game exits.
 
-**Scan Games** reads local installation records and adds new games while preserving existing profiles. If a previously discovered Epic or GOG executable is missing after a move, a rescan can update its path using the store's game ID. Review **Restore graphics when this executable exits** again after moving a GOG game. The automatic scan preference continues to scan Steam when you open the library. For Epic games, the launch request uses the Epic Games Launcher registered in Windows.
+If the configured process is unavailable or does not start within two minutes, use **Restore Previous Graphics** after the game ends. RedOverDrive verifies the current values before restoring the preset on its original GPU. **Review Preset** stages supported settings in **Global Graphics** for manual Apply.
+
+**Scan Games** reads local installation records and adds new games while preserving existing profiles. If a previously discovered Epic or GOG executable is missing after a move, a rescan can update its path using the store's game ID. Review the restoration option again after moving a game or copying your portable `Data` folder to a PC with different installation paths. The automatic scan preference continues to scan Steam when you open the library.
 
 ### Reset the shader cache
 
@@ -57,6 +59,10 @@ Backups include the current readable controls for the selected GPU model or iden
 ### Test a pixel format
 
 Select **Display → Color Settings → Output pixel format**. The driver supplies the available formats for the current connection. If the picture looks correct, select **Keep Format** within 15 seconds. Select **Revert Format** to restore the previous format sooner. RedOverDrive attempts to restore it automatically if the preview expires or readback fails, and reports whether the original signal was verified. The app must remain running until restoration finishes.
+
+### Change FreeSync on an extended desktop
+
+Open **Display**, select the monitor, change **AMD FreeSync**, then select **Apply**. For an identified HDMI display in a verified extended desktop, RedOverDrive reconnects to the AMD driver during Apply and verifies the setting on that monitor. The status shows the driver's FreeSync setting. Use the monitor's own menu to check its live VRR indicator.
 
 ## Screenshots
 

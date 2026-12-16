@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -9,11 +10,59 @@
 #include <memory>
 
 namespace at {
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+bool launchTestGameProtocol(std::wstring_view uri);
+#endif
 namespace {
 
 constexpr int margin = 26;
 bool sameTarget(const std::wstring& left, const std::wstring& right) {
     return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+std::optional<HANDLE> findLaunchedGameProcess(const fs::path& executable, const FILETIME& requested) {
+    DWORD session{};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return std::nullopt;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return std::nullopt;
+    const auto filename = executable.filename().wstring();
+    PROCESSENTRY32W entry{sizeof(entry)};
+    BOOL available = Process32FirstW(snapshot, &entry);
+    HANDLE match{};
+    bool uncertain = false;
+    for (; available; available = Process32NextW(snapshot, &entry)) {
+        if (!sameTarget(entry.szExeFile, filename)) continue;
+        DWORD candidateSession{};
+        if (!ProcessIdToSessionId(entry.th32ProcessID, &candidateSession) || candidateSession != session) continue;
+        const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
+        if (!process) {
+            uncertain |= GetLastError() != ERROR_INVALID_PARAMETER;
+            continue;
+        }
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            uncertain |= WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+        } else if (CompareFileTime(&created, &requested) >= 0) {
+            std::wstring image(32768, L'\0');
+            DWORD length = static_cast<DWORD>(image.size());
+            if (QueryFullProcessImageNameW(process, 0, image.data(), &length)) {
+                image.resize(length);
+                std::error_code error;
+                const auto resolved = fs::canonical(image, error);
+                if (!error && sameTarget(resolved.native(), executable.native()) &&
+                    WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                    match = process;
+                    break;
+                }
+                if (error) uncertain |= WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+            } else uncertain |= WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+        }
+        CloseHandle(process);
+    }
+    const bool complete = match || GetLastError() == ERROR_NO_MORE_FILES;
+    CloseHandle(snapshot);
+    if (!match && (!complete || uncertain)) return std::nullopt;
+    return match;
 }
 
 } // namespace
@@ -127,11 +176,18 @@ void App::saveGame(const GameId& id) {
         return;
     }
     applyText(L"game-edit/note", next.note);
+    if (const auto restore = draft_.find(L"game-edit/restore-on-exit"); restore != draft_.end())
+        next.restoreGraphicsOnExit = restore->second == L"1";
+    if (next.usesLauncher()) {
+        applyText(L"game-edit/tracked-executable", next.trackedExecutable);
+        if (next.steam && next.restoreGraphicsOnExit && next.trackedExecutable.empty()) {
+            notify(L"Choose the actual game executable to enable automatic restoration for Steam.");
+            return;
+        }
+    }
     if (!next.usesLauncher()) {
         applyText(L"game-edit/arguments", next.arguments);
         applyText(L"game-edit/executable", next.target);
-        if (const auto restore = draft_.find(L"game-edit/restore-on-exit"); restore != draft_.end())
-            next.restoreGraphicsOnExit = restore->second == L"1";
         if (const auto duplicate = findGame({next.target, false}); duplicate && duplicate != index) {
             notify(L"That executable is already in your library.");
             return;
@@ -175,11 +231,19 @@ void App::saveGame(const GameId& id) {
 
 void App::changeGameExecutable(const GameId& id) {
     const auto index = findGame(id);
-    if (!index || games_[*index].usesLauncher() || busy_) return;
+    if (!index || busy_ || libraryUnreadable_) return;
+    const auto& game = games_[*index];
     const auto file = fileDialog(false, L"Choose a game executable", L"*.exe", L"Windows application");
     if (!file) return;
     if (_wcsicmp(file->extension().c_str(), L".exe") != 0) { notify(L"Choose a Windows executable."); return; }
-    if (const auto duplicate = findGame({file->wstring(), false}); duplicate && duplicate != findGame(id)) {
+    if (game.usesLauncher()) {
+        if (sameTarget(file->wstring(), game.trackedExecutable)) draft_.erase(L"game-edit/tracked-executable");
+        else draft_[L"game-edit/tracked-executable"] = file->wstring();
+        notify(L"Game process selected. Save to update the game profile.");
+        sync(false);
+        return;
+    }
+    if (const auto duplicate = findGame({file->wstring(), false}); duplicate && duplicate != index) {
         notify(L"That executable is already in your library.");
         return;
     }
@@ -313,12 +377,28 @@ void App::launchGame(const GameId& id) {
         auto operation = std::get<Operation>(std::move(result));
         bool launched = false;
         if (operation.applied) {
-            const bool trackExit = !game.usesLauncher() && game.restoreGraphicsOnExit && !applied->empty();
-            const auto outcome = requestGameLaunch(game, launched, trackExit ? &trackedGameProcess_ : nullptr);
+            const bool trackExit = game.restoreGraphicsOnExit && !applied->empty();
+            if (trackExit && game.usesLauncher()) {
+                std::error_code error;
+                const fs::path file(game.restoreExecutable());
+                if (fs::is_regular_file(file, error)) {
+                    auto executable = fs::canonical(file, error);
+                    if (!error) {
+                        FILETIME requested{};
+                        GetSystemTimePreciseAsFileTime(&requested);
+                        launcherGameTracking_ = LauncherGameTracking{std::move(executable), requested,
+                            std::chrono::steady_clock::now() + std::chrono::minutes(2), std::nullopt};
+                    }
+                }
+            }
+            const auto outcome = requestGameLaunch(game, launched,
+                trackExit && !game.usesLauncher() ? &trackedGameProcess_ : nullptr);
             operation.message = outcome + L" Preset verified on " + targetLabel + L". " + operation.message;
-            if (launched && trackExit && (!trackedGameProcess_ || !SetTimer(hwnd_, gameExitTimer, 750, nullptr))) {
+            if (!launched) stopTrackingGameProcess();
+            else if (trackExit && ((!trackedGameProcess_ && !launcherGameTracking_) ||
+                                   !SetTimer(hwnd_, gameExitTimer, 750, nullptr))) {
                 stopTrackingGameProcess();
-                operation.message = L"Game started. Use Restore Previous Graphics because its process could not be tracked.";
+                operation.message += L" Game process unavailable. Use Restore Previous Graphics when finished.";
             }
             if (!launched && !applied->empty()) {
                 notify(L"Game launch failed. Restoring previous graphics…");
@@ -471,40 +551,82 @@ Operation App::restoreGameGraphics(Driver& driver, std::vector<Edits>& applied) 
     return {std::move(current), L"Previous graphics settings restored and verified.", true};
 }
 
-void App::restorePreviousGameGraphics() {
+void App::restorePreviousGameGraphics(bool automatic) {
     if (busy_ || gameGraphicsRestore_.empty() || !draft_.empty()) return;
-    if (snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
+    if (!automatic && snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
         notify(L"Select the GPU used by the game preset before restoring.");
         return;
     }
     stopTrackingGameProcess();
     auto applied = std::make_shared<std::vector<Edits>>(gameGraphicsRestore_);
-    work([applied](Driver& driver) -> WorkerResult { return restoreGameGraphics(driver, *applied); },
+    work([applied, gpu = snapshot_.gpu, display = snapshot_.display](Driver& driver) -> WorkerResult {
+        auto result = restoreGameGraphics(driver, *applied);
+        if (result.snapshot.gpu != gpu || result.snapshot.display != display)
+            result.snapshot = driver.refresh(gpu, display);
+        return result;
+    },
          [this, applied](const Operation&) { gameGraphicsRestore_ = std::move(*applied); });
 }
 
 void App::stopTrackingGameProcess() {
-    if (!trackedGameProcess_) return;
     if (hwnd_) KillTimer(hwnd_, gameExitTimer);
-    CloseHandle(trackedGameProcess_);
+    if (trackedGameProcess_) CloseHandle(trackedGameProcess_);
     trackedGameProcess_ = nullptr;
+    launcherGameTracking_.reset();
 }
 
 void App::checkGameProcess() {
-    if (!trackedGameProcess_) return;
-    const auto state = WaitForSingleObject(trackedGameProcess_, 0);
-    if (state == WAIT_TIMEOUT) return;
-    stopTrackingGameProcess();
-    if (state != WAIT_OBJECT_0) {
-        notify(L"The game process could not be tracked. Restore previous graphics from Gaming.");
-    } else if (busy_ || !draft_.empty() || gameGraphicsRestore_.empty() ||
-               snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
-        notify(L"The game exited. Restore previous graphics from Gaming when the original GPU is selected and edits are clear.");
-    } else {
-        restorePreviousGameGraphics();
+    using namespace std::chrono_literals;
+    if (gameGraphicsRestore_.empty()) { stopTrackingGameProcess(); return; }
+    const auto now = std::chrono::steady_clock::now();
+    const auto fail = [this](const wchar_t* message) {
+        stopTrackingGameProcess();
+        notify(message);
+        sync(false);
+    };
+    if (trackedGameProcess_) {
+        const auto state = WaitForSingleObject(trackedGameProcess_, 0);
+        if (state == WAIT_TIMEOUT) return;
+        if (state != WAIT_OBJECT_0) {
+            fail(L"Could not verify the game process exited. Use Restore Previous Graphics from Gaming.");
+            return;
+        }
+        if (launcherGameTracking_) {
+            CloseHandle(trackedGameProcess_);
+            trackedGameProcess_ = nullptr;
+            launcherGameTracking_->exited = now;
+        }
+    }
+    if (launcherGameTracking_) {
+        auto& tracker = *launcherGameTracking_;
+        const auto found = findLaunchedGameProcess(tracker.executable, tracker.requested);
+        if (found && *found) {
+            const bool firstMatch = !tracker.exited;
+            trackedGameProcess_ = *found;
+            tracker.exited.reset();
+            if (firstMatch) {
+                notify(L"Game process detected. Graphics will be restored at exit.");
+                sync(false);
+            }
+            return;
+        }
+        if (!tracker.exited) {
+            if (now >= tracker.deadline)
+                fail(L"The configured executable was not detected. Use Restore Previous Graphics from Gaming.");
+            return;
+        }
+        // Give a launcher a short window to replace the process with a new instance of the same executable.
+        if (now - *tracker.exited < 2s) return;
+        if (!found) {
+            if (now - *tracker.exited >= 5s)
+                fail(L"Could not confirm all game processes exited. Use Restore Previous Graphics from Gaming.");
+            return;
+        }
+    } else if (!trackedGameProcess_) {
+        stopTrackingGameProcess();
         return;
     }
-    sync(false);
+    if (!busy_ && draft_.empty()) restorePreviousGameGraphics(true);
 }
 
 std::wstring App::requestGameLaunch(const Game& game, bool& launched, HANDLE* process) {
@@ -519,6 +641,9 @@ std::wstring App::requestGameLaunch(const Game& game, bool& launched, HANDLE* pr
             }
             target += L"?action=launch&silent=true";
         }
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+        if (!launchTestGameProtocol(target)) return L"The test launcher could not start.";
+#else
         SHELLEXECUTEINFOW request{sizeof(request)};
         request.fMask = SEE_MASK_FLAG_NO_UI;
         request.hwnd = hwnd_;
@@ -526,6 +651,7 @@ std::wstring App::requestGameLaunch(const Game& game, bool& launched, HANDLE* pr
         request.lpFile = target.c_str();
         request.nShow = SW_SHOWNORMAL;
         if (!ShellExecuteExW(&request)) return L"Windows could not open " + std::wstring(game.sourceName()) + L".";
+#endif
     } else {
         const auto folder = fs::path(game.target).parent_path();
         auto command = L"\"" + game.target + L"\"";
@@ -655,7 +781,7 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
     }
     button(L"game-details-link", L"Game Details", margin + w - 224, headerY + 13, 112, 32,
         [this, target = y] { jumpToSection(target); }, Style::normal);
-    const int metadataHeight = !game.usesLauncher() ? 318 : game.source == GameSource::epic ? 195 : 143;
+    constexpr int metadataHeight = 318;
     const int columnWidth = (w - 50) / 2;
     if (c) {
         c->panel(margin, y, w, metadataHeight);
@@ -675,24 +801,40 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
         gameEdit(L"game-edit/arguments", L"Launch arguments", game.arguments, margin + 18, 119, w - 36);
         button(L"game-exe", L"Change Executable", margin + 18, y + 157, 162, 34,
             [this, id] { changeGameExecutable(id); }, Style::normal, !busy_, Glyph::folder);
-        const auto stagedRestore = draft_.find(L"game-edit/restore-on-exit");
-        const bool restoreOnExit = stagedRestore == draft_.end() ? game.restoreGraphicsOnExit : stagedRestore->second == L"1";
-        if (c) {
-            c->text(L"Restore graphics when this executable exits", margin + 18, y + 202, w - 94, 24, Face::label);
-            c->text(L"Use manual restore for launchers that start a separate game process.", margin + 18, y + 227, w - 36,
-                    24, Face::secondary, Color::muted);
-        }
-        button(L"game-restore-on-exit", restoreOnExit ? L"Restore graphics on exit enabled" : L"Restore graphics on exit disabled",
-            margin + w - 64, y + 199, 46, 34, [this, restoreOnExit, original = game.restoreGraphicsOnExit] {
-                const bool next = !restoreOnExit;
-                if (next == original && !draft_.contains(L"game-edit/executable")) {
-                    draft_.erase(L"game-edit/restore-on-exit");
-                } else {
-                    draft_[L"game-edit/restore-on-exit"] = next ? L"1" : L"0";
-                }
-                sync(false);
-            }, restoreOnExit ? Style::toggleOn : Style::toggle, !busy_ && !libraryUnreadable_);
     }
+    const auto stagedTracking = draft_.find(L"game-edit/tracked-executable");
+    const auto& trackingOverride = stagedTracking == draft_.end() ? game.trackedExecutable : stagedTracking->second;
+    const auto trackingPath = trackingOverride.empty() ? (game.steam ? std::wstring{} : path) : trackingOverride;
+    if (game.usesLauncher()) {
+        button(L"game-track-exe", L"Choose Game Executable", margin + 18, y + 148, 193, 34,
+            [this, id] { changeGameExecutable(id); }, Style::normal, !busy_ && !libraryUnreadable_, Glyph::folder);
+        if (!game.steam && !trackingOverride.empty()) {
+            button(L"game-default-track-exe", L"Use Launcher Default", margin + 218, y + 148, 172, 34,
+                [this, original = game.trackedExecutable] {
+                    if (original.empty()) draft_.erase(L"game-edit/tracked-executable");
+                    else draft_[L"game-edit/tracked-executable"] = L"";
+                    sync(false);
+                }, Style::normal, !busy_ && !libraryUnreadable_);
+        }
+        if (c) c->text(trackingPath.empty() ? L"Choose the executable that keeps running while you play." : trackingPath,
+            margin + 18, y + 184, w - 36, 24, Face::secondary, Color::muted, DT_PATH_ELLIPSIS);
+    }
+    const auto stagedRestore = draft_.find(L"game-edit/restore-on-exit");
+    const bool restoreOnExit = stagedRestore == draft_.end() ? game.restoreGraphicsOnExit : stagedRestore->second == L"1";
+    const int restoreY = game.usesLauncher() ? 211 : 199;
+    if (c) {
+        c->text(game.usesLauncher() ? L"Restore graphics when the game exits" : L"Restore graphics when this executable exits",
+                margin + 18, y + restoreY + 3, w - 94, 24, Face::label);
+        c->text(L"Keep RedOverDrive open until the game exits.", margin + 18, y + restoreY + 28, w - 36,
+                24, Face::secondary, Color::muted);
+    }
+    button(L"game-restore-on-exit", restoreOnExit ? L"Restore graphics on exit enabled" : L"Restore graphics on exit disabled",
+        margin + w - 64, y + restoreY, 46, 34, [this, restoreOnExit, original = game.restoreGraphicsOnExit] {
+            const bool next = !restoreOnExit;
+            if (next == original && !draft_.contains(L"game-edit/executable")) draft_.erase(L"game-edit/restore-on-exit");
+            else draft_[L"game-edit/restore-on-exit"] = next ? L"1" : L"0";
+            sync(false);
+        }, restoreOnExit ? Style::toggleOn : Style::toggle, !busy_ && !libraryUnreadable_ && !trackingPath.empty());
     if (!game.usesLauncher() || game.source == GameSource::epic) {
         const bool local = !game.usesLauncher();
         const int toolsY = y + (local ? 157 : 105);
@@ -733,8 +875,11 @@ int App::gaming(const Canvas* c, int width) {
         std::vector<std::wstring>{L"Game Library", L"Global Graphics"}, y, width);
     if (!gameGraphicsRestore_.empty()) {
         const auto available = !busy_ && draft_.empty();
-        if (c) c->text(trackedGameProcess_ ? L"Previous graphics will be restored when the game executable exits." :
-                        L"Previous graphics settings are available for this session.", margin, y, w, 23,
+        const auto restoreStatus = trackedGameProcess_ || (launcherGameTracking_ && launcherGameTracking_->exited)
+            ? L"Automatic graphics restoration is active."
+            : launcherGameTracking_ ? L"Waiting for the configured game executable…"
+                                    : L"Previous graphics settings are available for this session.";
+        if (c) c->text(restoreStatus, margin, y, w, 23,
                        Face::body, Color::muted);
         button(L"restore-game-graphics", L"Restore Previous Graphics", margin, y + 26, 192, 34,
             [this] { restorePreviousGameGraphics(); }, Style::normal, available);

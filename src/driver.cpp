@@ -669,7 +669,8 @@ fs::path savePendingRecovery(const fs::path& target, const Profile& profile) {
     return writeProfile(pending, profile) ? pending : fs::path{};
 }
 
-class SettingsListener final : public IADLX3DSettingsChangedListener, public IADLXGPUTuningChangedListener {
+class SettingsListener final : public IADLX3DSettingsChangedListener, public IADLXGPUTuningChangedListener,
+                               public IADLXDisplaySettingsChangedListener {
 public:
     explicit SettingsListener(std::function<void()> notify) : notify_(std::move(notify)) {}
 
@@ -680,6 +681,7 @@ public:
 
     adlx_bool ADLX_STD_CALL On3DSettingsChanged(IADLX3DSettingsChangedEvent*) override { return changed(); }
     adlx_bool ADLX_STD_CALL OnGPUTuningChanged(IADLXGPUTuningChangedEvent*) override { return changed(); }
+    adlx_bool ADLX_STD_CALL OnDisplaySettingsChanged(IADLXDisplaySettingsChangedEvent*) override { return changed(); }
 
 private:
     adlx_bool changed() {
@@ -725,7 +727,7 @@ public:
 
 private:
     void open();
-    void close();
+    ADLX_RESULT close(bool preserveFactoryBaselines = false);
     void inspectTuning(Live& live);
     void inspectGraphics(Live& live);
     void inspectDisplays(Live& live, const std::wstring& key);
@@ -754,6 +756,7 @@ private:
     IADLX3DSettingsChangedHandlingPtr graphicsEvents_;
     IADLXGPUTuningChangedHandlingPtr tuningEvents_;
     IADLXDisplayServicesPtr displays_;
+    IADLXDisplayChangedHandlingPtr displayEvents_;
     IADLXDesktopServicesPtr desktops_;
     IADLXPerformanceMonitoringServicesPtr perf_;
     IADLXGPUMetricsSupportPtr metricSupport_;
@@ -805,6 +808,8 @@ void Driver::Impl::open() {
             graphicsEvents_->Add3DSettingsEventListener(settingsListener_.get()) != ADLX_OK) graphicsEvents_.Release();
         if (!tuning_ || !ok(tuning_->GetGPUTuningChangedHandling(&tuningEvents_)) || !tuningEvents_ ||
             tuningEvents_->AddGPUTuningEventListener(settingsListener_.get()) != ADLX_OK) tuningEvents_.Release();
+        if (!displays_ || !ok(displays_->GetDisplayChangedHandling(&displayEvents_)) || !displayEvents_ ||
+            displayEvents_->AddDisplaySettingsEventListener(settingsListener_.get()) != ADLX_OK) displayEvents_.Release();
     }
     if (trackTelemetry_) setTelemetryTracking(true);
 }
@@ -816,12 +821,14 @@ void Driver::Impl::setTelemetryTracking(bool enabled) {
     if (result == ADLX_OK) trackingTelemetry_ = enabled;
 }
 
-void Driver::Impl::close() {
+ADLX_RESULT Driver::Impl::close(bool preserveFactoryBaselines) {
     if (settingsListener_) settingsListener_->disconnect();
     const bool graphicsDetached = !graphicsEvents_ || graphicsEvents_->Remove3DSettingsEventListener(settingsListener_.get()) == ADLX_OK;
     const bool tuningDetached = !tuningEvents_ || tuningEvents_->RemoveGPUTuningEventListener(settingsListener_.get()) == ADLX_OK;
+    const bool displayDetached = !displayEvents_ || displayEvents_->RemoveDisplaySettingsEventListener(settingsListener_.get()) == ADLX_OK;
     graphicsEvents_.Release();
     tuningEvents_.Release();
+    displayEvents_.Release();
     metricSupport_.Release();
     metricGpu_.Release();
     metricKey_.clear();
@@ -836,7 +843,7 @@ void Driver::Impl::close() {
     const auto terminated = system_ && terminate_ ? terminate_() : ADLX_OK;
     system_ = nullptr;
     terminate_ = nullptr;
-    if ((!graphicsDetached || !tuningDetached || !autoListeners_.empty()) &&
+    if ((!graphicsDetached || !tuningDetached || !displayDetached || !autoListeners_.empty()) &&
         terminated != ADLX_OK && terminated != ADLX_ORPHAN_OBJECTS) {
         // The driver may still call this listener. Keep it inert and retain the runtime until process exit.
         settingsListener_.release();
@@ -846,11 +853,12 @@ void Driver::Impl::close() {
     settingsListener_.reset();
     autoListeners_.clear();
     autoRun_.reset();
-    autoFactoryBaselines_.clear();
+    if (!preserveFactoryBaselines) autoFactoryBaselines_.clear();
     library_ = nullptr;
     tried_ = retry_ = false;
     version_.clear();
     error_.clear();
+    return terminated;
 }
 
 Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect,
@@ -1714,6 +1722,14 @@ Operation Driver::Impl::apply(const Edits& edits) {
             return fail(L"Turn off Enhanced Sync before changing vertical refresh, or refresh its status when unavailable.");
     }
 
+    const auto* display = selectedDisplay(live.snapshot);
+    const bool reopenAfterFreeSync = targets.contains(L"freesync") && display && display->connector == L"HDMI" &&
+        !display->colorTarget.empty() && std::ranges::count_if(live.snapshot.displays, [](const Display& monitor) {
+            return monitor.active() && !monitor.colorTarget.empty();
+        }) > 1;
+    if (reopenAfterFreeSync && autoRun_)
+        return fail(L"Wait for Auto Tuning to finish before changing FreeSync on this display.");
+
     if (displayChanged) {
         if (targets.contains(L"color-depth")) {
             const auto screen = std::ranges::find(live.snapshot.displays, edits.display, &Display::key);
@@ -1836,6 +1852,29 @@ Operation Driver::Impl::apply(const Edits& edits) {
     });
     if (updated.gpu.empty() || (!result.applied && !result.restored))
         updated = inspect(edits.gpu, edits.display).snapshot;
+    if (reopenAfterFreeSync && result.attempted) {
+        // Some HDMI displays reconfigure only when the ADLX session ends. Finish it here while the window stays open.
+        // Release transaction bindings before closing ADLX. Keep the software's verified factory snapshots.
+        writes.clear();
+        live = Live{std::move(live.snapshot)};
+        const auto closed = close(true);
+        updated = inspect(edits.gpu, edits.display).snapshot;
+        if (closed == ADLX_OK && (result.applied || result.restored)) {
+            for (int attempt = 0; attempt < 6 && !matches(updated, result.applied); ++attempt) {
+                Sleep(200);
+                updated = inspect(edits.gpu, edits.display).snapshot;
+            }
+        }
+        if (result.applied && (closed != ADLX_OK || !matches(updated, true))) {
+            result.applied = false;
+            result.message = L"FreeSync was written, but the reopened AMD driver session did not verify the changes. Review the current values.";
+        } else if (result.applied) {
+            result.message = L"Changes applied and verified after reconnecting to the AMD driver.";
+        } else if (result.restored && (closed != ADLX_OK || !matches(updated, false))) {
+            result.restored = false;
+            result.message = L"The reopened AMD driver session could not verify the previous display settings.";
+        }
+    }
     if (result.applied && checkRsr && !updated.rsr.enabled && updated.rsr.supported != false &&
         updated.rsr.discoveryResult != ADLX_NOT_SUPPORTED && updated.rsr.supportResult != ADLX_NOT_SUPPORTED)
         result.message += L" Radeon Super Resolution status was unavailable.";

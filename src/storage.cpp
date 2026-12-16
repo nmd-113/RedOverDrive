@@ -91,6 +91,12 @@ bool validGameGraphics(const GameGraphicsProfile& graphics) {
         std::ranges::all_of(graphics.values, [](const auto& entry) { return settingKey(entry.first); });
 }
 
+bool absoluteExecutable(const std::wstring& text) {
+    if (!cleanText(text)) return false;
+    const fs::path path(text);
+    return path.is_absolute() && _wcsicmp(path.extension().c_str(), L".exe") == 0;
+}
+
 bool validGame(const Game& game) {
     if (game.name.empty() || game.arguments.size() > 240 || !cleanText(game.name) ||
         !cleanText(game.note) || !cleanText(game.arguments) || !cleanText(game.target)) return false;
@@ -100,10 +106,11 @@ bool validGame(const Game& game) {
         if (game.steam || game.storeId.empty() || game.storeId.size() > 20 ||
             game.storeId.find_first_not_of(L"0123456789") != game.storeId.npos) return false;
     } else if (game.source != GameSource::local || !game.storeId.empty()) return false;
-    if (game.usesLauncher() && game.restoreGraphicsOnExit) return false;
+    if (!game.trackedExecutable.empty() &&
+        (!game.usesLauncher() || !absoluteExecutable(game.trackedExecutable))) return false;
+    if (game.steam && game.restoreGraphicsOnExit && game.trackedExecutable.empty()) return false;
     if (game.steam) return game.source == GameSource::local && steamId(game.target);
-    const fs::path target(game.target);
-    return target.is_absolute() && _wcsicmp(target.extension().c_str(), L".exe") == 0;
+    return absoluteExecutable(game.target);
 }
 
 bool sameGameTarget(const Game& left, const Game& right) {
@@ -253,16 +260,16 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
     std::wistringstream in(readText(file));
     std::wstring header;
     size_t count{};
-    if (!(in >> header >> count) ||
-        (header != L"AT-GAMES-1" && header != L"AT-GAMES-2" && header != L"AT-GAMES-3" &&
-         header != L"AT-GAMES-4" && header != L"AT-GAMES-5") || count > 1000) return {};
+    if (!(in >> header >> count) || count > 1000 || header.size() != 10 ||
+        !header.starts_with(L"AT-GAMES-") || header.back() < L'1' || header.back() > L'6') return {};
+    const int version = header.back() - L'0';
     std::vector<Game> games;
     for (size_t i = 0; i < count; ++i) {
         Game game;
         if (!(in >> game.steam >> game.lastLaunch >> std::quoted(game.name) >>
               std::quoted(game.target) >> std::quoted(game.note))) return {};
-        if (header != L"AT-GAMES-1" && !(in >> std::quoted(game.arguments))) return {};
-        if (header == L"AT-GAMES-3" || header == L"AT-GAMES-4" || header == L"AT-GAMES-5") {
+        if (version >= 2 && !(in >> std::quoted(game.arguments))) return {};
+        if (version >= 3) {
             bool hasGraphics{};
             if (!(in >> hasGraphics)) return {};
             if (hasGraphics) {
@@ -280,12 +287,16 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
                 game.graphics = std::move(graphics);
             }
         }
-        if ((header == L"AT-GAMES-4" || header == L"AT-GAMES-5") && !(in >> game.restoreGraphicsOnExit)) return {};
-        if (header == L"AT-GAMES-5") {
+        if (version >= 4 && !(in >> game.restoreGraphicsOnExit)) return {};
+        if (version >= 5) {
             int source{};
             if (!(in >> source >> std::quoted(game.storeId)) || source < 0 || source > static_cast<int>(GameSource::gog)) return {};
             game.source = static_cast<GameSource>(source);
         }
+        if (version >= 6) {
+            in >> std::ws;
+            if (in.peek() != L'"' || !(in >> std::quoted(game.trackedExecutable))) return {};
+        } else if (game.usesLauncher() && game.restoreGraphicsOnExit) return {};
         if (!validGame(game) || duplicateGame(game, games, games.size())) return {};
         games.push_back(std::move(game));
     }
@@ -297,11 +308,16 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
 
 bool writeLibrary(const fs::path& file, const std::vector<Game>& games) {
     if (games.size() > 1000) return false;
-    const bool hasSource = std::ranges::any_of(games, [](const Game& game) { return game.source != GameSource::local; });
+    const bool hasTracking = std::ranges::any_of(games, [](const Game& game) {
+        return game.usesLauncher() && (game.restoreGraphicsOnExit || !game.trackedExecutable.empty());
+    });
+    const bool hasSource = hasTracking || std::ranges::any_of(games, [](const Game& game) {
+        return game.source != GameSource::local;
+    });
     const bool hasExitRestore = hasSource || std::ranges::any_of(games, &Game::restoreGraphicsOnExit);
     const bool hasProfiles = hasExitRestore || std::ranges::any_of(games, [](const Game& game) { return game.graphics.has_value(); });
     std::wostringstream out;
-    out << (hasSource ? L"\uFEFFAT-GAMES-5\n" : hasExitRestore ? L"\uFEFFAT-GAMES-4\n" :
+    out << (hasTracking ? L"\uFEFFAT-GAMES-6\n" : hasSource ? L"\uFEFFAT-GAMES-5\n" : hasExitRestore ? L"\uFEFFAT-GAMES-4\n" :
         hasProfiles ? L"\uFEFFAT-GAMES-3\n" : L"\uFEFFAT-GAMES-2\n")
         << games.size() << L'\n';
     for (size_t i = 0; i < games.size(); ++i) {
@@ -318,6 +334,7 @@ bool writeLibrary(const fs::path& file, const std::vector<Game>& games) {
         }
         if (hasExitRestore) out << L' ' << game.restoreGraphicsOnExit;
         if (hasSource) out << L' ' << static_cast<int>(game.source) << L' ' << std::quoted(game.storeId);
+        if (hasTracking) out << L' ' << std::quoted(game.trackedExecutable);
         out << L'\n';
     }
     return atomicWrite(file, out.str());
@@ -409,6 +426,8 @@ GameScanChanges mergeDiscoveredGames(std::vector<Game>& library, std::vector<Gam
             std::error_code error;
             const auto prior = fs::status(existing->target, error);
             if (prior.type() == fs::file_type::not_found && fs::is_regular_file(game.target, error)) {
+                if (CompareStringOrdinal(existing->trackedExecutable.c_str(), -1,
+                    existing->target.c_str(), -1, TRUE) == CSTR_EQUAL) existing->trackedExecutable.clear();
                 existing->target = std::move(game.target);
                 existing->restoreGraphicsOnExit = false;
                 ++changes.relocated;

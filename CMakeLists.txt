@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RedOverDrive VERSION 0.2 LANGUAGES CXX RC)
+project(RedOverDrive VERSION 0.3 LANGUAGES CXX RC)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Use the MSVC x64 toolchain.")
@@ -57,11 +57,17 @@ if(BUILD_TESTING)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_disabled.cmake")
     if(REDOVERDRIVE_UI_TESTS)
         add_red_over_drive(RedOverDriveSimulated tests/simulated_driver.cpp)
+        target_compile_definitions(RedOverDriveSimulated PRIVATE REDOVERDRIVE_TEST_GAME_PROTOCOLS)
         add_test(NAME GameLaunch
             COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_launch.ps1"
                 -Application $<TARGET_FILE:RedOverDriveSimulated>
                 -Output "${CMAKE_CURRENT_BINARY_DIR}/game-launch")
         set_tests_properties(GameLaunch PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+        add_test(NAME LauncherGameRestore
+            COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_launch.ps1"
+                -Application $<TARGET_FILE:RedOverDriveSimulated>
+                -Output "${CMAKE_CURRENT_BINARY_DIR}/launcher-game-restore" -LauncherRestoreTests)
+        set_tests_properties(LauncherGameRestore PROPERTIES RUN_SERIAL TRUE TIMEOUT 75)
         add_test(NAME PixelFormatPreview
             COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_launch.ps1"
                 -Application $<TARGET_FILE:RedOverDriveSimulated>

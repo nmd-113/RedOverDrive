@@ -1,19 +1,18 @@
-# RedOverDrive 0.2
+# RedOverDrive 0.3
 
-This Windows x64 update adds AMD Auto Tuning, improves game preset launch and recovery, and reorganizes graphics and display settings. The portable ZIP includes the executable, license, documentation, and screenshots. A separate SHA-256 checksum verifies the download.
+This portable Windows x64 release updates FreeSync on extended HDMI displays and adds automatic graphics restoration for Steam and Epic Games.
 
-## Highlights
+## What's new
 
-- **Tuning** offers AMD Auto Tuning on supported GPUs at verified factory settings. Adapter selection distinguishes identical GPU models when Windows identifies each device.
-- **Gaming** discovers Steam, Epic Games, and GOG titles. Launch applies and verifies the game's saved graphics preset on the selected GPU. For games started directly by executable, the app can restore previous settings when the process exits.
-- **Display** groups FreeSync and scaling separately from color controls. Pixel Format uses a timed preview with automatic reversion. Gamma checks the selected monitor's SDR state independently of other displays.
-- **Global Graphics and game profiles** share a settings order. Graphics and display settings can be backed up. Reset Shader Cache asks for confirmation.
-- **Layout** improves navigation and readability at high DPI. Settings groups show dividers between rows. **Metrics** adds CPU and RAM readings, fullscreen FPS where supported, and CSV session logging.
+- **FreeSync on extended HDMI displays.** Apply reconnects to the AMD driver for the selected HDMI display in a verified extended desktop, then rereads the setting. The RedOverDrive window stays open. Pending FreeSync changes show the last driver reading, and display settings notifications trigger a refresh.
+- **Automatic restoration for Steam and Epic.** Enable **Restore graphics when the game exits** under **Game Details** and start the game with **Launch**. For Steam, choose the executable that runs during gameplay. Epic defaults to the executable from its installation record and lets you choose another. Once the configured game exits, RedOverDrive verifies and restores the previous graphics settings on the original GPU. Keep RedOverDrive open during the game. If detection times out, use **Restore Previous Graphics** after the game ends.
 
-## Update from 0.1
+## Update from 0.2
 
-Close RedOverDrive, extract `RedOverDrive-0.2-win-x64.zip`, and start `RedOverDrive.exe`. Existing preferences, game profiles, and recovery files remain available. If you use `--portable`, keep the existing `Data` folder beside the new executable.
+Close RedOverDrive, extract `RedOverDrive-0.3-win-x64.zip`, and open `RedOverDrive.exe`. Existing preferences, game profiles, and recovery files are supported. If you use `--portable`, keep your `Data` folder beside the new executable. If you move to a PC with different game paths, review the configured executable in each launcher profile.
 
-## Compatibility
+## Compatibility and checks
 
-GPU controls require a compatible AMD driver with ADLX. Available controls depend on the GPU, display, and driver. GPU Scaling can be enabled or disabled when the driver reports RSR unavailable. Each saved game preset applies to the selected GPU's global settings. Use **Restore Previous Graphics** after a game launched through Steam or Epic Games.
+GPU controls require a compatible AMD driver with ADLX. Game process detection uses Windows and requires no additional software, service, or elevation. Game presets apply to the selected GPU while active.
+
+The RX 7800 XT confirmed both FreeSync transitions by driver readback with RedOverDrive open. The TV's live VRR indicator still requires an on-device check. Steam and Epic restoration was verified with separate Windows game and launcher processes and a simulated driver.

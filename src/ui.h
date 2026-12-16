@@ -192,7 +192,7 @@ private:
                                        const std::wstring& gpu, const std::wstring& display,
                                        std::vector<Edits>& applied);
     static Operation restoreGameGraphics(Driver& driver, std::vector<Edits>& applied);
-    void restorePreviousGameGraphics();
+    void restorePreviousGameGraphics(bool automatic = false);
     void stopTrackingGameProcess();
     void checkGameProcess();
     void saveGame(const GameId& id);
@@ -309,6 +309,13 @@ private:
     std::vector<Game> games_;
     std::vector<Edits> gameGraphicsRestore_;
     HANDLE trackedGameProcess_{};
+    struct LauncherGameTracking {
+        fs::path executable;
+        FILETIME requested{};
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<std::chrono::steady_clock::time_point> exited;
+    };
+    std::optional<LauncherGameTracking> launcherGameTracking_;
 };
 
 int probe(const fs::path& file, bool disabled);

@@ -38,7 +38,9 @@ struct Game {
     bool restoreGraphicsOnExit{};
     GameSource source{};
     std::wstring storeId;
+    std::wstring trackedExecutable;
     bool usesLauncher() const { return steam || source == GameSource::epic; }
+    const std::wstring& restoreExecutable() const { return trackedExecutable.empty() ? target : trackedExecutable; }
     std::wstring_view sourceName() const {
         if (steam) return L"Steam";
         if (source == GameSource::epic) return L"Epic Games";

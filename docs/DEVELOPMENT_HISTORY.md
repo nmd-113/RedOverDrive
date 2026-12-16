@@ -2,6 +2,20 @@
 
 These notes record internal builds before and after the initial RedOverDrive 0.1 release. Version numbers in the validation sections identify the builds used for testing.
 
+## Changes leading to 0.3
+
+### Automatic graphics restoration for Steam and Epic
+
+Game profiles can opt in to restoring the saved baseline when the configured game executable exits. Steam requires a selected executable. Epic uses its installation record by default and supports an override. The app matches a newly started process by its full executable path in the current Windows session, then verifies the preset state before restoring it on the original GPU. The library reads all previous formats. The new format records launcher tracking preferences.
+
+Portable UI fixtures exercised both launcher protocols with separate launcher and game processes. Steam coverage included an older instance at the same path and an unrelated process with the same filename. Both cases verified restoration after the game exited with the launcher still open. The fixtures used a simulated driver and launchers.
+
+### FreeSync on extended HDMI displays
+
+On the RX 7800 XT, RedOverDrive 0.2 and a separate ADL query both reported FreeSync changing on Samsung HDMI before the app closed. The TV was reported to blank and change state at app exit. Applying FreeSync on an identified HDMI display in a verified extended desktop now ends and reopens the AMD session before reporting success. The reopened session verifies the selected display and the transaction's values. Display settings notifications also schedule a refresh in the app.
+
+A local test verified both FreeSync transitions through the reconnect path and restored the starting state on the Samsung. The VG27A on DisplayPort stayed enabled. GPU Scaling, brightness, output color depth and the Pixel Format preview reported the requested values while the original driver session was open. Both monitors matched their readable baselines after restoration. The TV's on-screen VRR state still requires an on-device check. Local results are under `build/validation/freesync-extended`.
+
 ## Changes leading to 0.2
 
 ### Regression review

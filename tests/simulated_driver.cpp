@@ -1,11 +1,31 @@
 #include "driver.h"
 
+#include <windows.h>
 #include <atomic>
 #include <chrono>
 #include <fstream>
 #include <thread>
 
 namespace at {
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+bool launchTestGameProtocol(std::wstring_view uri) {
+    std::wstring module(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    if (!length || length >= module.size()) return false;
+    module.resize(length);
+    const auto directory = std::filesystem::path(module).parent_path();
+    const auto launcher = directory / L"TestLauncher.exe";
+    auto command = L"\"" + launcher.wstring() + L"\" \"" + std::wstring(uri) + L"\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(launcher.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, directory.c_str(), &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+#endif
+
 namespace {
 constexpr std::wstring_view firstGpu = L"fixture";
 constexpr std::wstring_view secondGpu = L"fixture-b";
