@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -107,10 +108,42 @@ struct Profile {
     bool operator==(const Profile&) const = default;
 };
 
+enum class GpuKind { unknown, integrated, discrete };
+
 struct Device {
     std::wstring key, modelKey, name, driver, software, memoryType;
     unsigned memoryMb{};
+    std::wstring instance, location;
+    GpuKind kind{};
+    bool external{};
+    std::wstring recoveryKey, legacyRecoveryKey;
 };
+
+inline std::optional<size_t> selectGpu(std::span<const Device> devices, std::wstring_view exact,
+                                       std::wstring_view preferred, bool complete) {
+    const auto only = [&](std::wstring_view wanted, auto field) -> std::optional<size_t> {
+        const auto first = std::ranges::find(devices, wanted, field);
+        if (first == devices.end() || std::ranges::find(first + 1, devices.end(), wanted, field) != devices.end()) return {};
+        return static_cast<size_t>(first - devices.begin());
+    };
+    if (!exact.empty()) return only(exact, &Device::key);
+    if (!complete) return {};
+    if (!preferred.empty()) return only(preferred, &Device::instance);
+    if (devices.size() == 1) return 0;
+    return {};
+}
+
+enum class DisplayColorMode { unknown, sdr, hdr, wideColor, advancedColor };
+
+inline std::wstring_view displayColorModeName(DisplayColorMode mode) {
+    switch (mode) {
+    case DisplayColorMode::sdr: return L"SDR";
+    case DisplayColorMode::hdr: return L"HDR";
+    case DisplayColorMode::wideColor: return L"Wide color gamut";
+    case DisplayColorMode::advancedColor: return L"Advanced Color";
+    default: return L"Unavailable";
+    }
+}
 
 struct Display {
     std::wstring key, name, gpu, identity;
@@ -120,6 +153,12 @@ struct Display {
     std::optional<bool> desktopAttached;
     int width{}, height{}, desktopWidth{}, desktopHeight{};
     double refresh{};
+    std::optional<bool> canChangePixelFormat;
+    std::vector<std::wstring> supportedPixelFormats;
+    std::optional<int> pixelFormatValue;
+    std::vector<int> supportedPixelFormatValues;
+    DisplayColorMode colorMode{};
+    std::wstring colorTarget;
     bool active() const { return desktopAttached == true; }
     bool canConfigure() const { return active() && !identity.empty(); }
 };
@@ -155,6 +194,21 @@ struct DisplayGamma {
     bool operator==(const DisplayGamma&) const = default;
 };
 
+struct RsrState {
+    std::optional<int> discoveryResult, supportResult, enabledResult;
+    std::optional<bool> supported, enabled;
+};
+
+struct ShaderCacheState {
+    std::optional<int> discoveryResult, supportResult;
+    std::optional<bool> supported;
+};
+
+enum class AutoTuningMode { undervoltGpu = 1, overclockGpu, overclockVram };
+inline constexpr std::array autoTuningModes{
+    AutoTuningMode::undervoltGpu, AutoTuningMode::overclockGpu, AutoTuningMode::overclockVram};
+inline constexpr std::array autoTuningNames{L"Undervolt GPU", L"Overclock GPU", L"Overclock VRAM"};
+
 struct Snapshot {
     std::vector<Device> devices;
     std::vector<Display> displays;
@@ -164,8 +218,11 @@ struct Snapshot {
     Range fanTemperature, fanSpeed;
     std::vector<std::pair<int, std::wstring>> presets;
     std::optional<int> currentPreset;
+    bool presetModeKnown{};
     std::optional<int> automaticMode;
     std::optional<bool> factory;
+    std::array<std::optional<bool>, autoTuningModes.size()> autoTuningSupport;
+    bool tuningReadbackReady{}, autoTuningPending{}, tuningWriteBlocked{};
     std::optional<unsigned> systemRamMb;
     bool customResolutionsSupported{};
     std::vector<CustomResolution> customResolutions;
@@ -173,6 +230,8 @@ struct Snapshot {
     std::wstring customResolutionUnavailable;
     std::optional<DisplayGamma> displayGamma;
     std::wstring displayGammaUnavailable;
+    RsrState rsr;
+    ShaderCacheState shaderCache;
 };
 
 constexpr bool tuning(Group group) {
@@ -190,9 +249,10 @@ inline Profile tuningProfile(const Snapshot& snapshot) {
 }
 
 enum Metric { usage, temperature, hotspot, clock, memoryClock, boardPower, chipPower, fanRpm,
-              memoryUsed, voltage, metricCount };
+              memoryUsed, voltage, cpuUsage, systemRamUsed, fps, metricCount };
 inline constexpr std::array<std::string_view, metricCount> metricColumns{"gpu_usage_pct", "gpu_temp_c", "hotspot_c",
-    "gpu_clock_mhz", "vram_clock_mhz", "board_power_w", "chip_power_w", "fan_rpm", "vram_used_mb", "voltage_mv"};
+    "gpu_clock_mhz", "vram_clock_mhz", "board_power_w", "chip_power_w", "fan_rpm", "vram_used_mb", "voltage_mv",
+    "cpu_usage_pct", "system_ram_used_mb", "fps"};
 
 struct Metrics {
     std::wstring gpu;
@@ -211,6 +271,7 @@ struct Edits {
     std::vector<FanPoint> oldCurve, curve;
     std::optional<bool> factory;
     std::optional<int> preset, automaticMode;
+    bool presetModeKnown{};
     std::optional<Display> displayOutput;
 };
 

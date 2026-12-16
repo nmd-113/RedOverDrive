@@ -1,16 +1,82 @@
 #include "../src/storage.h"
+#include "../src/auto_tuning.h"
+#include "../src/launcher_scan.h"
+#include "../src/display_color.h"
+#include "../src/settings_backup.h"
 #include "../src/transaction.h"
 
 #include <windows.h>
 
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <thread>
 
 namespace {
 
 bool check(bool expression, const char* message) {
     if (!expression) std::cerr << message << '\n';
     return expression;
+}
+
+bool autoTuningChecks() {
+    using namespace at;
+    using namespace std::chrono_literals;
+    Snapshot factory;
+    factory.gpu = L"adapter-a";
+    factory.factory = true;
+    factory.presetModeKnown = factory.tuningReadbackReady = true;
+    factory.automaticMode = 0;
+    factory.autoTuningSupport = {true, false, std::nullopt};
+    factory.fields.push_back({L"core-voltage", L"GPU voltage", L"mV", Group::core, {900, 1200, 1}, 1150});
+    factory.curve = {{30, 15}, {80, 100}};
+    bool passed = check(canStartAutoTuning(factory, 0) && !canStartAutoTuning(factory, 1) &&
+        !canStartAutoTuning(factory, 2) && !canStartAutoTuning(factory, 3), "Auto Tuning mode support was ignored");
+    auto active = factory;
+    active.currentPreset = 2;
+    passed &= check(!canStartAutoTuning(active, 0), "Active driver preset could start Auto Tuning");
+    active = factory;
+    active.factory = std::nullopt;
+    passed &= check(!canStartAutoTuning(active, 0), "Unknown factory state could start Auto Tuning");
+    active = factory;
+    active.autoTuningPending = true;
+    passed &= check(!canStartAutoTuning(active, 0), "Pending run could start Auto Tuning again");
+    active = factory;
+    active.automaticMode = 1;
+    active.fields.front().value = 1100;
+    passed &= check(!canStartAutoTuning(active, 0) && !sameTuningState(factory, active),
+        "Active Auto Tuning was accepted as the factory baseline");
+
+    AutoTuningCompletion listener;
+    passed &= check(!listener.waitFor(1ms) && !autoTuningModeVerified(factory, active, 0, std::nullopt),
+        "Auto Tuning was verified before the callback");
+    const AutoTuningFlags selected{true, false, false}, wrong{false, true, false}, mixed{true, true, false};
+    std::jthread driver([&] { listener.record(selected); });
+    const auto completion = listener.waitFor(500ms);
+    listener.record(wrong);
+    passed &= check(completion == selected && listener.waitFor(0ms) == selected &&
+        autoTuningModeVerified(factory, active, 0, completion) && autoTuningReadbackAvailable(factory, active) &&
+        !autoTuningModeVerified(factory, active, 0, mixed) && !autoTuningModeVerified(factory, factory, 0, completion),
+        "Auto Tuning accepted an incorrect completion event or stale readback");
+    active.gpu = L"adapter-b";
+    passed &= check(!autoTuningModeVerified(factory, active, 0, completion),
+        "Auto Tuning completion verified the wrong GPU");
+    factory.devices = {{factory.gpu, L"same-model"}};
+    active.devices = {{active.gpu, L"same-model"}};
+    passed &= check(!differentTuningGpu(factory, active), "Different runtime keys alone identified two physical GPUs");
+    factory.devices.front().recoveryKey = L"instance:physical-a";
+    active.devices.front().recoveryKey = L"instance:physical-b";
+    passed &= check(differentTuningGpu(factory, active), "A separately identified GPU would be locked by pending Auto Tuning");
+    active.devices.front().recoveryKey = L"instance:physical-a";
+    passed &= check(!differentTuningGpu(factory, active), "A changed GPU key released its own pending tuning lock");
+    active = factory;
+    active.fields.front().value.reset();
+    passed &= check(!autoTuningReadbackAvailable(factory, active) && !sameTuningState(factory, active),
+        "Missing voltage readback was accepted");
+    active = factory;
+    active.curve.front().speed++;
+    passed &= check(!sameTuningState(factory, active), "Different fan curve was accepted as restored");
+    return passed;
 }
 
 bool profileChecks(const at::fs::path& dir) {
@@ -76,6 +142,14 @@ bool profileChecks(const at::fs::path& dir) {
         at::readPreferences(preferences, &unreadable).intervalMs == 5000 && !unreadable, "v1 preferences failed to migrate");
     passed &= check(writeText(preferences, L"\uFEFFAT-PREFS-1\n5000 1 0 junk\n") &&
         at::readPreferences(preferences, &unreadable).intervalMs == 1500 && unreadable, "Corrupt preferences indistinguishable from missing");
+    auto perGpu = read;
+    perGpu.preferredGpu = L"PCI\\VEN_1002&DEV_747E\\PORT-B";
+    passed &= check(at::writePreferences(preferences, perGpu) &&
+        at::readPreferences(preferences, &unreadable).preferredGpu == perGpu.preferredGpu && !unreadable,
+        "GPU preference did not round-trip its exact instance ID");
+    passed &= check(writeText(preferences, L"\uFEFFAT-PREFS-3\n1500 1 0 0 1 0\nno-quotes\n") &&
+        at::readPreferences(preferences, &unreadable).preferredGpu.empty() && unreadable,
+        "Invalid GPU preference was accepted");
     const auto games = dir / L"games";
     const std::vector<at::Game> library{{L"Game \"One\"", L"C:\\Games\\One.exe", L"Ține minte", 123, false, L"-width 1920"},
                                        {L"Steam Game", L"1234", L"", 0, true}};
@@ -93,6 +167,13 @@ bool profileChecks(const at::fs::path& dir) {
     passed &= check(!unreadable && loadedGraphics.size() == 2 && loadedGraphics[0].graphics == withGraphics[0].graphics &&
         loadedGraphics[0].arguments == library[0].arguments && loadedGraphics[1].graphics == withGraphics[1].graphics,
         "V3 game graphics did not preserve GPU binding, disabled values or separate titles");
+    auto withExitRestore = withGraphics;
+    withExitRestore[0].restoreGraphicsOnExit = true;
+    const bool savedExitRestore = at::writeLibrary(games, withExitRestore);
+    const auto loadedExitRestore = at::readLibrary(games, &unreadable);
+    passed &= check(savedExitRestore && !unreadable && loadedExitRestore.size() == 2 &&
+        loadedExitRestore[0].restoreGraphicsOnExit && !loadedExitRestore[1].restoreGraphicsOnExit &&
+        loadedExitRestore[0].graphics == withGraphics[0].graphics, "V4 opt-in restore did not round-trip");
     auto invalidGraphics = withGraphics;
     invalidGraphics[0].graphics->gpuModel.clear();
     passed &= check(!at::writeLibrary(games, invalidGraphics), "An unbound game graphics profile was written");
@@ -127,6 +208,57 @@ bool profileChecks(const at::fs::path& dir) {
     const std::string csvText((std::istreambuf_iterator<char>(csvInput)), {});
     passed &= check(csvText.starts_with("elapsed_ms,gpu_usage_pct,") && csvText.find("\r\n0,4.5,") != csvText.npos &&
         csvText.find("\r\n3150,,") != csvText.npos, "CSV did not preserve timing or missing values");
+    return passed;
+}
+
+bool backupChecks(const at::fs::path& dir) {
+    using namespace at;
+    Snapshot current;
+    current.gpu = L"gpu";
+    current.display = L"screen";
+    current.devices.push_back({L"gpu", L"model", L"GPU"});
+    current.displays.push_back({L"screen", L"Monitor", L"gpu", L"exact \"identity\""});
+    current.displays.front().desktopAttached = true;
+    current.fields = {
+        {L"anti-lag", L"Anti-lag", L"", Group::graphics, {0, 1, 1}, 0, true},
+        {L"afmf", L"AFMF", L"", Group::graphics, {0, 1, 1}, 1, true},
+        {L"freesync", L"FreeSync", L"", Group::display, {0, 1, 1}, 1, true}
+    };
+    current.fields[1].systemWide = true;
+    const auto graphics = captureSettings(current, Group::graphics);
+    const auto display = captureSettings(current, Group::display);
+    bool passed = check(graphics && graphics->values == std::map<std::wstring, int>{{L"anti-lag", 0}},
+        "Graphics backup omitted Off or included a system-wide value");
+    if (!graphics || !display) return false;
+    const auto file = dir / L"display.atsettings";
+    passed &= check(writeSettingsBackup(file, *display) && readSettingsBackup(file) == display,
+        "Display backup file did not round-trip");
+    const SettingsBackup invalid;
+    passed &= check(!writeSettingsBackup(file, invalid) && readSettingsBackup(file) == display,
+        "Invalid backup replaced an existing display backup");
+    const auto encoded = serializeSettingsBackup(*display);
+    passed &= check(parseSettingsBackup(encoded) == display, "Display backup did not round-trip");
+    passed &= check(!parseSettingsBackup(encoded + L"extra") &&
+        !parseSettingsBackup(L"AT-SETTINGS-1\ngraphics \"model\" \"\" \"\" 2\nanti-lag 1\nanti-lag 0\n"),
+        "Backup parser accepted trailing data or duplicate settings");
+    current.fields.front().value = 1;
+    const auto preview = previewSettingsRestore(current, Group::graphics, *graphics);
+    passed &= check(preview.error.empty() && preview.draft == std::map<std::wstring, std::wstring>{{L"value/anti-lag", L"0"}},
+        "Graphics restore did not stage the verified difference");
+    auto other = current.displays.front();
+    other.key = L"identical-screen";
+    current.displays.push_back(other);
+    passed &= check(!captureSettings(current, Group::display) &&
+        !previewSettingsRestore(current, Group::display, *display).error.empty(), "Ambiguous monitor identity accepted");
+    current.displays.erase(current.displays.begin());
+    current.display = other.key;
+    passed &= check(!previewSettingsRestore(current, Group::display, *display).error.empty(),
+        "Display restore accepted another monitor with the same fingerprint");
+    current.displays.front().identity = L"other monitor";
+    passed &= check(!previewSettingsRestore(current, Group::display, *display).error.empty(),
+        "Display restore accepted the wrong monitor");
+    passed &= check(!previewSettingsRestore(current, Group::display, *graphics).error.empty(),
+        "Display restore accepted a graphics backup");
     return passed;
 }
 
@@ -243,8 +375,139 @@ bool transactionChecks() {
         freshRollbackMismatch.attempted && a == 1, "Fresh rollback mismatch was accepted");
     passed &= check(at::gpuModel(L"PCI\\VEN_1002&DEV_747E\\6&1") == L"PCI\\VEN_1002&DEV_747E" &&
         at::gpuModel(L"other") == L"other", "GPU identity normalization failed");
+    at::Device first{L"slot-a@1", L"identical-model", L"Same Radeon"}, second{L"slot-b@2", L"identical-model", L"Same Radeon"};
+    first.instance = L"slot-a";
+    second.instance = L"slot-b";
+    const std::array gpus{first, second};
+    const std::array reordered{second, first};
+    const std::array missing{first};
+    const std::array conflicting{second, second};
+    passed &= check(!at::selectGpu(gpus, {}, {}, true) && at::selectGpu(gpus, second.key, {}, true) == 1 &&
+        at::selectGpu(reordered, {}, second.instance, true) == 0 && !at::selectGpu(missing, second.key, first.instance, true) &&
+        !at::selectGpu(missing, {}, second.instance, true) && !at::selectGpu(conflicting, second.key, {}, true) &&
+        !at::selectGpu(conflicting, {}, second.instance, true) && !at::selectGpu(missing, {}, first.instance, false) &&
+        at::selectGpu(missing, {}, {}, true) == 0, "GPU selection fell back, ignored identity, or depended on enumeration order");
     const auto success = at::applyWrites({{L"first", [&] { a = 5; return 0; }, restoreA, aOk, aRestored}}, 99);
     return check(success.applied && a == 5, "Successful write was rejected") && passed;
+}
+
+bool displayColorChecks() {
+    using namespace at;
+    const DesktopRegion primary{0, 0, 2560, 1440};
+    const DesktopRegion secondary{-2560, 0, 2560, 1440};
+    const AdapterLuid adapter{1, 0};
+    const AdapterLuid otherAdapter{2, 0};
+    const MonitorModel sameModel{12, 34};
+    const MonitorModel otherModel{12, 35};
+    std::array targets{
+        WindowsColorTarget{primary, adapter, sameModel, L"primary", 1, DisplayColorMode::sdr, true},
+        WindowsColorTarget{secondary, adapter, sameModel, L"secondary", 2, DisplayColorMode::hdr, true},
+    };
+
+    bool passed = check(findDisplayColorTarget(targets, primary, adapter, sameModel) == &targets[0] &&
+        findDisplayColorTarget(targets, secondary, adapter, sameModel) == &targets[1],
+        "Identical extended monitors did not map to their own SDR and HDR targets");
+    targets[1].mode = DisplayColorMode::unknown;
+    passed &= check(findDisplayColorTarget(targets, primary, adapter, sameModel) == &targets[0] &&
+        findDisplayColorTarget(targets, secondary, adapter, sameModel) == &targets[1],
+        "Unknown color on a secondary display changed the primary mapping");
+    passed &= check(findDisplayColorTarget(targets, primary, {}, sameModel) == &targets[0],
+        "Matching monitor model and geometry were rejected when ADLX had no adapter LUID");
+    passed &= check(!findDisplayColorTarget(targets, primary, otherAdapter, sameModel) &&
+        !findDisplayColorTarget(targets, primary, adapter, otherModel) &&
+        !findDisplayColorTarget(targets, primary, {}, {}),
+        "Wrong adapter, wrong monitor model, or missing identity was accepted");
+
+    targets[1].desktop = primary;
+    targets[1].devicePath.clear();
+    passed &= check(!findDisplayColorTarget(targets, primary, adapter, sameModel),
+        "A second path with the same geometry was ignored because its identity was unavailable");
+    targets[1].desktop.reset();
+    targets[0].independent = false;
+    passed &= check(!findDisplayColorTarget(targets, primary, adapter, sameModel), "A cloned target was accepted");
+    targets[0].independent = true;
+    targets[0].desktop.reset();
+    passed &= check(!findDisplayColorTarget(targets, primary, adapter, sameModel), "Missing target geometry was accepted");
+    targets[0].desktop = primary;
+    targets[0].devicePath.clear();
+    passed &= check(!findDisplayColorTarget(targets, primary, adapter, sameModel), "A missing monitor path was accepted");
+    return passed;
+}
+
+bool launcherChecks(const at::fs::path& dir) {
+    using namespace at;
+    const auto manifests = dir / L"manifests";
+    const auto install = dir / L"Installed";
+    fs::create_directory(manifests);
+    fs::create_directory(install);
+    std::ofstream(install / L"game.exe").put('x');
+    std::ofstream(install / L"gog.exe").put('x');
+    std::ofstream(dir / L"outside.exe").put('x');
+    const auto manifest = [&](const char* filename, const char* exe, const char* name, bool incomplete = false,
+                              const char* category = "games", const char* app = "artifact") {
+        std::ofstream out(manifests / filename);
+        out << "{\"AppCategories\":[" << std::quoted(category) << "],\"AppName\":" << std::quoted(app) <<
+            ",\"bIsIncompleteInstall\":" << (incomplete ? "true" : "false") <<
+            ",\"bIsApplication\":true,\"bIsExecutable\":true,\"CatalogNamespace\":\"namespace\",\"CatalogItemId\":\"item\"," <<
+            "\"DisplayName\":" << std::quoted(name) << ",\"InstallLocation\":" <<
+            std::quoted(install.generic_string()) << ",\"LaunchExecutable\":" << std::quoted(exe) << "}";
+    };
+    manifest("valid.item", "game.exe", "Epic Test");
+    manifest("duplicate.item", "game.exe", "Epic Test");
+    manifest("incomplete.item", "game.exe", "Incomplete", true, "games", "incomplete");
+    manifest("tool.item", "game.exe", "Tool", false, "tools", "tool");
+    manifest("traversal.item", "../outside.exe", "Traversal", false, "games", "traversal");
+    manifest("uri.item", "game.exe", "Invalid route", false, "games", "artifact?install=true");
+    manifest("stale.item", "deleted.exe", "Uninstalled", false, "games", "stale");
+    std::ofstream(manifests / L"malformed.item") << "{?";
+    bool partial = false;
+    auto epic = scanEpicManifests(manifests, partial);
+    bool passed = check(partial && epic.size() == 1 && epic[0].source == GameSource::epic && epic[0].usesLauncher() &&
+        epic[0].storeId == L"namespace:item:artifact" && epic[0].name == L"Epic Test", "Epic metadata validation failed");
+    auto gog = gogInstalledGame(L"GOG Test", install, install / L"gog.exe", L"--test");
+    passed &= check(gog && !gog->usesLauncher() && gog->source == GameSource::gog && gog->arguments == L"--test" &&
+        !gogInstalledGame(L"Outside", install, dir / L"outside.exe", L"") &&
+        !gogInstalledGame(L"Missing", install, L"missing.exe", L"") &&
+        !gogInstalledGame(L"ADS", install, L"game.exe:bad.exe", L""), "GOG executable validation failed");
+    if (epic.size() == 1 && gog) {
+        gog->storeId = L"1234567890";
+        std::vector<Game> library{epic.front()};
+        library.front().name = L"Customized";
+        library.front().note = L"Keep my profile";
+        library.front().graphics = GameGraphicsProfile{L"model", L"GPU", {{L"chill", 1}}};
+        auto moved = epic.front();
+        moved.target = (install / L"moved.exe").wstring();
+        const auto firstScan = mergeDiscoveredGames(library, {epic.front(), moved, *gog, *gog});
+        passed &= check(firstScan.added == 1 && firstScan.relocated == 0 &&
+            library.front().name == L"Customized" && library.front().note == L"Keep my profile",
+            "Re-scan duplicated or replaced a saved game");
+        auto movedGog = *gog;
+        movedGog.target = (install / L"moved-gog.exe").wstring();
+        fs::rename(gog->target, movedGog.target);
+        library.back().restoreGraphicsOnExit = true;
+        library.back().arguments = L"--custom";
+        const auto secondScan = mergeDiscoveredGames(library, {movedGog});
+        passed &= check(secondScan.relocated == 1 && secondScan.added == 0 && library.back().target == movedGog.target &&
+            !library.back().restoreGraphicsOnExit && library.back().arguments == L"--custom",
+            "GOG reinstall stranded or rewrote an existing profile");
+        const auto file = dir / L"launchers.atdata";
+        const bool saved = writeLibrary(file, library);
+        const auto loaded = readLibrary(file);
+        passed &= check(saved && loaded.size() == 2 && loaded[0].storeId == library[0].storeId &&
+            loaded[0].graphics == library[0].graphics && loaded[1].source == GameSource::gog &&
+            loaded[1].storeId == gog->storeId && loaded[1].arguments == L"--custom", "New launcher library format did not round-trip");
+        library[0].restoreGraphicsOnExit = true;
+        passed &= check(!writeLibrary(file, library), "Epic launcher exit would trigger restore");
+        fs::remove(file);
+    }
+    for (const auto& entry : fs::directory_iterator(manifests)) fs::remove(entry.path());
+    fs::remove(manifests);
+    fs::remove(install / L"game.exe");
+    fs::remove(install / L"gog.exe");
+    fs::remove(install / L"moved-gog.exe");
+    fs::remove(install);
+    fs::remove(dir / L"outside.exe");
+    return passed;
 }
 
 } // namespace
@@ -254,8 +517,13 @@ int main() {
     if (!at::fs::create_directory(scratch)) return 2;
     const bool profiles = profileChecks(scratch);
     const bool transactions = transactionChecks();
-    for (const auto* name : {L"sample.atprofile", L"sample.atprofile.pending-1.atprofile", L"prefs", L"games", L"metrics.csv"})
+    const bool backups = backupChecks(scratch);
+    const bool displayColor = displayColorChecks();
+    const bool launchers = launcherChecks(scratch);
+    const bool autoTuning = autoTuningChecks();
+    for (const auto* name : {L"sample.atprofile", L"sample.atprofile.pending-1.atprofile", L"prefs", L"games",
+                           L"metrics.csv", L"display.atsettings"})
         at::fs::remove(scratch / name);
     at::fs::remove(scratch);
-    return profiles && transactions ? 0 : 1;
+    return profiles && transactions && backups && displayColor && launchers && autoTuning ? 0 : 1;
 }

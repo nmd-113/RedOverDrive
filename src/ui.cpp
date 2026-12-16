@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "auto_tuning.h"
 #include "app_identity.h"
 
 #include <dbt.h>
@@ -27,6 +28,9 @@ constexpr std::array<const wchar_t*, 5> pageNames{L"Home", L"Gaming", L"Performa
 constexpr std::array<Glyph, 5> pageIcons{Glyph::home, Glyph::gamepad, Glyph::gauge, Glyph::chip, Glyph::sliders};
 constexpr wchar_t bodyClass[] = REDOVERDRIVE_NAME_W L".Content";
 constexpr UINT ensureVisible = WM_APP + 2;
+constexpr UINT pixelFormatReady = WM_APP + 3;
+constexpr UINT driverSettingsChanged = WM_APP + 4;
+constexpr UINT_PTR pixelFormatTimer = 4;
 
 LRESULT CALLBACK trackMouse(HWND window, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR wheelScrollsPage) {
     if (wheelScrollsPage && (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL))
@@ -240,7 +244,10 @@ void Worker::dispatch() {
 void Worker::loop(bool disabled, const fs::path& data) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
-        Driver driver(disabled, data);
+        Driver driver(disabled, data, [this] {
+            if (!settingsChangeQueued_.exchange(true) && !PostMessageW(receiver_, driverSettingsChanged, 0, 0))
+                settingsChangeQueued_ = false;
+        });
         for (;;) {
             std::pair<Task, Callback> job;
             {
@@ -278,6 +285,7 @@ App::App(HINSTANCE instance, bool disabled, fs::path data) : instance_(instance)
 }
 
 App::~App() {
+    stopTrackingGameProcess();
     worker_.reset();
     if (scrollTimer_) CloseHandle(scrollTimer_);
     if (windowIcon_) DestroyIcon(windowIcon_);
@@ -426,6 +434,9 @@ LRESULT CALLBACK App::windowProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         auto* limits = reinterpret_cast<MINMAXINFO*>(l);
         const UINT dpi = app->dpi_;
         limits->ptMinTrackSize = {MulDiv(880, dpi, 96), MulDiv(580, dpi, 96)};
+        MONITORINFO monitor{sizeof(monitor)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+            limits->ptMinTrackSize.y = std::min(limits->ptMinTrackSize.y, monitor.rcWork.bottom - monitor.rcWork.top);
         return 0;
     }
     case WM_SIZE:
@@ -491,25 +502,65 @@ LRESULT CALLBACK App::windowProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case workerMessage: app->worker_->dispatch(); return 0;
+    case driverSettingsChanged:
+        app->worker_->acknowledgeSettingsChange();
+        app->refreshAfterSettingsChange();
+        return 0;
     case WM_ENDSESSION:
-        if (w) app->saveWindowState();
+        if (w) {
+            app->answerPixelFormatPreview(false);
+            app->saveWindowState();
+        }
+        return 0;
+    case pixelFormatReady:
+        if (app->pixelFormatPreview_) {
+            {
+                std::scoped_lock lock(app->pixelFormatPreview_->mutex);
+                app->pixelFormatDeadline_ = app->pixelFormatPreview_->deadline;
+            }
+            if (app->pixelFormatCanBeConfirmed()) {
+                SetTimer(hwnd, pixelFormatTimer, 200, nullptr);
+                app->notify(L"Keep the pixel format if the image looks correct.");
+                app->sync(false);
+            }
+        }
         return 0;
     case WM_ACTIVATEAPP:
         if (!w) app->stopScrollAnimation();
+        // Some driver installations do not send events for changes made by another application.
+        if (w && app->device()) app->refreshAfterSettingsChange();
         app->updateTimer();
         if (w) app->measure();
         return 0;
     case WM_TIMER:
+        if (w == pixelFormatTimer) {
+            if (!app->pixelFormatCanBeConfirmed()) KillTimer(hwnd, pixelFormatTimer);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (w == monitorTimer) app->measure();
+        if (w == gameExitTimer) app->checkGameProcess();
         if (w == hardwareRefreshTimer && app->hardwareRefreshArmed_) {
+            if (GetCapture()) return 0;
             KillTimer(hwnd, hardwareRefreshTimer);
             app->hardwareRefreshArmed_ = false;
-            if (app->hardwareRefreshReady()) app->refresh(true, {}, {}, true);
+            if (app->hardwareRefreshReady()) app->refresh(app->hardwareRefreshPending_, {}, {}, true);
         }
         return 0;
     case WM_CLOSE:
+        if (app->pixelFormatPreview_) {
+            app->answerPixelFormatPreview(false);
+            return 0;
+        }
         if (app->busy_) { app->notify(L"Wait for the current hardware operation to finish."); return 0; }
         if (!app->leaveDraft()) return 0;
+        if (!app->gameGraphicsRestore_.empty() && MessageBoxW(hwnd,
+            L"Closing keeps the current game graphics settings and ends restoration for this session. Close RedOverDrive?",
+            appName, MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return 0;
+        if (!app->recordedMetrics_.empty()) {
+            const auto response = MessageBoxW(hwnd, L"Save the recorded metrics before closing?", appName,
+                                              MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON1);
+            if (response == IDCANCEL || (response == IDYES && !app->saveMetricsLog())) return 0;
+        }
         app->saveWindowState();
         DestroyWindow(hwnd);
         return 0;
@@ -649,19 +700,21 @@ void App::drawShell(const Canvas* c) {
                [this, page] { navigate(page); }, page_ == page ? Style::selected : Style::nav, true, pageIcons[i]);
     }
     const auto* current = device();
-    button(L"gpu", current ? current->name : (busy_ ? L"Detecting GPU…" : L"No AMD GPU"), w - 344, 16, 224, 36, [this] {
+    const auto gpuCaption = current ? gpuLabel(*current) : snapshot_.devices.empty() ?
+        (busy_ ? L"Detecting GPU…" : L"No AMD GPU") : L"Select GPU";
+    button(L"gpu", gpuCaption, w - 344, 16, 224, 36, [this] {
         std::vector<std::wstring> names;
         int selected = -1;
         for (const auto& gpu : snapshot_.devices) {
             if (gpu.key == snapshot_.gpu) selected = static_cast<int>(names.size());
-            names.push_back(gpu.name.empty() ? L"AMD GPU" : gpu.name);
+            names.push_back(gpuLabel(gpu, true));
         }
         choose(controls_.at(L"gpu").hwnd, names, selected, [this](size_t i) {
             if (snapshot_.devices[i].key != snapshot_.gpu && leaveDraft())
                 refresh(false, snapshot_.devices[i].key);
         });
-    }, Style::normal, current && !busy_ && snapshot_.devices.size() > 1,
-       snapshot_.devices.size() > 1 ? Glyph::chevronDown : Glyph::chip);
+    }, Style::normal, !busy_ && !snapshot_.devices.empty() && (!current || snapshot_.devices.size() > 1),
+       !snapshot_.devices.empty() && (!current || snapshot_.devices.size() > 1) ? Glyph::chevronDown : Glyph::chip);
     button(L"refresh", L"Refresh", w - 110, 16, 86, 36,
         [this] { if (leaveDraft()) refresh(true); }, Style::normal, !busy_, Glyph::refresh);
 }
@@ -687,11 +740,24 @@ void App::drawEditBar(const Canvas* c) {
     if (c) {
         c->box(sidebarWidth, y, w - sidebarWidth, editBarHeight, Color::sidebar);
         c->line(sidebarWidth, y, w, y, Color::line);
-        const auto status = busy_ ? L"Working…" : draft_.empty() ? L"No pending changes" :
+        const auto now = std::chrono::steady_clock::now();
+        const auto status = pixelFormatDeadline_ > now ?
+            L"Reverting in " + std::to_wstring(std::chrono::ceil<std::chrono::seconds>(pixelFormatDeadline_ - now).count()) + L" s" :
+            pixelFormatPreview_ ? L"Checking pixel format…" :
+            busy_ ? L"Working…" : draft_.empty() ? L"No pending changes" :
             gameProfilePage() ? L"Unsaved profile changes" :
+            settingsRefreshPending_ ? L"Refresh pending · edits kept" :
             displayPage() && draft_.size() == 1 && draft_.contains(L"display-gamma") ? L"Gamma change pending" : L"Unapplied changes";
         c->text(status, sidebarWidth + 26, y, w - sidebarWidth - 277, editBarHeight, Face::label,
                 draft_.empty() ? Color::muted : Color::accent);
+        return;
+    }
+    if (pixelFormatPreview_) {
+        const bool available = pixelFormatCanBeConfirmed();
+        button(L"editbar-pixel-revert", L"Revert Format", w - 266, y + 9, 118, 36,
+            [this] { answerPixelFormatPreview(false); }, Style::normal, available);
+        button(L"editbar-pixel-keep", L"Keep Format", w - 146, y + 9, 122, 36,
+            [this] { answerPixelFormatPreview(true); }, Style::accent, available, Glyph::check);
         return;
     }
     button(L"editbar-discard", L"Discard", w - 252, y + 9, 96, 36, [this] { discard(); },
@@ -782,6 +848,20 @@ void App::sync(bool shell, bool scrollingList) {
 void App::scroll(int value) {
     moveScroll(value);
     stopScrollAnimation();
+}
+
+void App::jumpToSection(int y) {
+    scroll(y - 12);
+    if (!keyboardFocus_) return;
+    const Control* first = nullptr;
+    for (const auto& [key, control] : controls_) {
+        const auto& bounds = control.bounds;
+        if (GetParent(control.hwnd) != viewport_ || !IsWindowEnabled(control.hwnd) ||
+            bounds.top < y || bounds.bottom > scroll_ + viewportHeight_) continue;
+        if (!first || std::pair{bounds.top, bounds.left} < std::pair{first->bounds.top, first->bounds.left})
+            first = &control;
+    }
+    SetFocus(first ? first->hwnd : viewport_);
 }
 
 void App::wheelScroll(int delta) {
@@ -1348,6 +1428,21 @@ const Device* App::device() const {
     return found == snapshot_.devices.end() ? nullptr : &*found;
 }
 
+std::wstring App::gpuLabel(const Device& gpu, bool details) const {
+    std::wstring name = gpu.name.empty() ? L"AMD GPU" : gpu.name;
+    if (snapshot_.devices.size() > 1) {
+        const auto position = std::ranges::find(snapshot_.devices, gpu.key, &Device::key) - snapshot_.devices.begin();
+        name = L"GPU " + std::to_wstring(position + 1) + L" · " + name;
+    }
+    if (details) {
+        if (gpu.external) name += L" · External";
+        else if (gpu.kind == GpuKind::integrated) name += L" · Integrated";
+        else if (gpu.kind == GpuKind::discrete) name += L" · Discrete";
+        if (!gpu.location.empty()) name += L" · " + gpu.location;
+    }
+    return name;
+}
+
 const Display* App::display() const {
     const auto found = std::ranges::find(snapshot_.displays, snapshot_.display, &Display::key);
     return found == snapshot_.displays.end() ? nullptr : &*found;
@@ -1362,6 +1457,7 @@ bool App::leaveDraft() {
 }
 
 void App::navigate(Page page, int tab, DisplaySection section) {
+    if (pixelFormatPreview_) return;
     if (page == page_ && tab == tab_ && section == displaySection_) return;
     if (!leaveDraft()) return;
     page_ = page;
@@ -1377,7 +1473,9 @@ void App::navigate(Page page, int tab, DisplaySection section) {
 }
 
 bool App::telemetryActive() const {
-    if (!hwnd_ || busy_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) || !telemetryPage() || snapshot_.gpu.empty()) return false;
+    if (!hwnd_ || busy_ || snapshot_.gpu.empty()) return false;
+    if (recordingGpu_ == snapshot_.gpu) return true;
+    if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_) || !telemetryPage()) return false;
     if (!prefs_.pauseInBackground) return true;
     DWORD process{};
     GetWindowThreadProcessId(GetForegroundWindow(), &process);
@@ -1387,8 +1485,15 @@ bool App::telemetryActive() const {
 void App::updateTimer() {
     if (!hwnd_) return;
     KillTimer(hwnd_, monitorTimer);
-    if (telemetryActive())
-        SetTimer(hwnd_, monitorTimer, prefs_.intervalMs, nullptr);
+    const bool active = telemetryActive();
+    if (active) SetTimer(hwnd_, monitorTimer, prefs_.intervalMs, nullptr);
+    if (worker_ && active != trackingRequested_) {
+        trackingRequested_ = active;
+        worker_->run([active](Driver& driver) -> WorkerResult {
+            driver.setTelemetryTracking(active);
+            return Metrics{};
+        }, [](WorkerResult) {});
+    }
 }
 
 void App::measure() {
@@ -1403,9 +1508,20 @@ void App::measure() {
             history_.push_back(metrics_);
             const auto timeWindow = static_cast<std::uint64_t>(60 * prefs_.intervalMs);
             while (history_.size() > 60 || metrics_.timeMs - history_.front().timeMs > timeWindow) history_.pop_front();
+            if (recordingGpu_ == metrics_.gpu) {
+                recordedMetrics_.push_back(metrics_);
+                if (recordedMetrics_.size() >= 1800) {
+                    recordingGpu_.clear();
+                    notify(L"Session log stopped at 1,800 samples. Open Metrics to save it.");
+                    updateTimer();
+                    sync(false);
+                }
+            }
             if (const auto exportButton = controls_.find(L"export-metrics"); exportButton != controls_.end())
                 EnableWindow(exportButton->second.hwnd, TRUE);
-            const auto empty = [](const Metrics& m) { return std::ranges::none_of(m.values, [](auto v) { return v.has_value(); }); };
+            const auto empty = [](const Metrics& m) {
+                return std::none_of(m.values.begin(), m.values.begin() + cpuUsage, [](auto v) { return v.has_value(); });
+            };
             const std::wstring warning = L"Live metrics unavailable. Use Refresh to reconnect.";
             if (!empty(metrics_) && metricsWarning_) {
                 metricsWarning_ = false;
@@ -1420,7 +1536,12 @@ void App::measure() {
 }
 
 void App::accept(Snapshot snapshot, bool keepDraft) {
+    if (selectedGpuKey_.empty() && !snapshot.gpu.empty()) selectedGpuKey_ = snapshot.gpu;
     if (snapshot.gpu != snapshot_.gpu) { metrics_ = {}; history_.clear(); metricsWarning_ = false; }
+    if (!recordingGpu_.empty() && recordingGpu_ != snapshot.gpu) {
+        recordingGpu_.clear();
+        notify(L"Session log stopped because the GPU changed. Open Metrics to save it.");
+    }
     snapshot_ = std::move(snapshot);
     if (!keepDraft) draft_.clear();
     busy_ = false;
@@ -1431,19 +1552,37 @@ void App::accept(Snapshot snapshot, bool keepDraft) {
 
 void App::refresh(bool reconnect, std::wstring gpu, std::wstring display, bool automatic) {
     if (busy_) return;
-    if (gpu.empty()) gpu = snapshot_.gpu;
-    if (display.empty()) display = snapshot_.display;
+    const bool choosingGpu = !gpu.empty();
+    if (choosingGpu) selectedGpuKey_ = gpu;
+    else {
+        gpu = selectedGpuKey_;
+        if (display.empty()) display = snapshot_.display;
+    }
     if (reconnect) hardwareRefreshPending_ = false;
+    settingsRefreshPending_ = false;
     busy_ = true;
     if (!automatic) notify(L"Reading AMD devices and capabilities…");
     sync();
     updateTimer();
-    worker_->run([gpu = std::move(gpu), display = std::move(display), reconnect](Driver& driver) -> WorkerResult {
-        return driver.refresh(gpu, display, reconnect);
-    }, [this, automatic](WorkerResult result) {
+    worker_->run([gpu = std::move(gpu), display = std::move(display), reconnect,
+                  preferred = prefs_.preferredGpu](Driver& driver) -> WorkerResult {
+        return driver.refresh(gpu, display, reconnect, preferred);
+    }, [this, automatic, choosingGpu](WorkerResult result) {
         auto current = std::get<Snapshot>(std::move(result));
         if (!automatic || current.gpu != snapshot_.gpu || current.display != snapshot_.display ||
             current.status != snapshot_.status) notify(L"");
+        if (choosingGpu && current.gpu == selectedGpuKey_) {
+            const auto gpu = std::ranges::find(current.devices, current.gpu, &Device::key);
+            if (gpu != current.devices.end()) {
+                const auto preferred = !gpu->instance.empty() && std::ranges::count(current.devices, gpu->instance, &Device::instance) == 1
+                    ? gpu->instance : std::wstring{};
+                if (prefs_.preferredGpu != preferred) {
+                    prefs_.preferredGpu = preferred;
+                    if (preferencesUnreadable_ || !writePreferences(localFile(L"preferences.atdata"), prefs_))
+                        notify(L"GPU selected for this session. The preference could not be saved.");
+                }
+            }
+        }
         accept(std::move(current));
     });
 }
@@ -1454,8 +1593,15 @@ void App::refreshAfterHardwareChange() {
     updateHardwareRefreshTimer();
 }
 
+void App::refreshAfterSettingsChange() {
+    if (settingsRefreshPending_) return;
+    settingsRefreshPending_ = true;
+    updateHardwareRefreshTimer();
+    if (!draft_.empty()) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 bool App::hardwareRefreshReady() const {
-    return hardwareRefreshPending_ && !busy_ && draft_.empty() && !choosing_ &&
+    return (hardwareRefreshPending_ || settingsRefreshPending_) && !busy_ && draft_.empty() && !choosing_ &&
         IsWindowEnabled(hwnd_) && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
 }
 
@@ -1470,7 +1616,7 @@ void App::updateHardwareRefreshTimer() {
     }
 }
 
-void App::work(Worker::Task task, std::function<void(const Operation&)> onComplete, DisplayEdit displayEdit) {
+void App::work(Worker::Task task, std::function<void(Operation&)> onComplete, DisplayEdit displayEdit) {
     if (busy_) return;
     busy_ = true;
     notify(L"Waiting for the driver…");
@@ -1489,6 +1635,7 @@ void App::work(Worker::Task task, std::function<void(const Operation&)> onComple
         bool keepDraft = !operation.applied && !draft_.empty() && sameTarget &&
             updated.fields == snapshot_.fields &&
             updated.curve == snapshot_.curve && updated.factory == snapshot_.factory &&
+            updated.presetModeKnown == snapshot_.presetModeKnown &&
             updated.currentPreset == snapshot_.currentPreset && updated.automaticMode == snapshot_.automaticMode &&
             updated.displayGamma == snapshot_.displayGamma && updated.currentResolution == snapshot_.currentResolution &&
             updated.customResolutions == snapshot_.customResolutions;
@@ -1511,6 +1658,48 @@ void App::discard() {
     draft_.clear();
     notify(L"Pending edits discarded.");
     sync(false);
+}
+
+bool App::pixelFormatCanBeConfirmed() const {
+    return pixelFormatPreview_ && pixelFormatDeadline_ > std::chrono::steady_clock::now();
+}
+
+void App::answerPixelFormatPreview(bool keep) {
+    if (!pixelFormatPreview_) return;
+    {
+        std::scoped_lock lock(pixelFormatPreview_->mutex);
+        if (pixelFormatPreview_->keep.has_value()) return;
+        pixelFormatPreview_->keep = keep && pixelFormatCanBeConfirmed();
+    }
+    pixelFormatPreview_->changed.notify_one();
+    KillTimer(hwnd_, pixelFormatTimer);
+    pixelFormatDeadline_ = {};
+    notify(keep ? L"Verifying the selected pixel format…" : L"Restoring the previous pixel format…");
+    sync(false);
+}
+
+void App::previewPixelFormat(int format) {
+    if (busy_ || !displayPage() || resolutionsPage()) return;
+    if (!draft_.empty()) {
+        notify(L"Apply or discard your pending display edits before testing a pixel format.");
+        return;
+    }
+    pixelFormatPreview_ = std::make_shared<PixelFormatPreview>();
+    work([expected = snapshot_, format, preview = pixelFormatPreview_, window = hwnd_](Driver& driver) -> WorkerResult {
+        return driver.previewPixelFormat(expected, format, [preview, window] {
+            using namespace std::chrono_literals;
+            std::unique_lock lock(preview->mutex);
+            if (preview->keep.has_value()) return false;
+            preview->deadline = std::chrono::steady_clock::now() + 15s;
+            if (!PostMessageW(window, pixelFormatReady, 0, 0)) return false;
+            return preview->changed.wait_until(lock, preview->deadline, [&] { return preview->keep.has_value(); }) &&
+                preview->keep == true;
+        });
+    }, [this](const Operation&) {
+        KillTimer(hwnd_, pixelFormatTimer);
+        pixelFormatDeadline_ = {};
+        pixelFormatPreview_.reset();
+    });
 }
 
 std::optional<CustomResolution> App::customResolutionDraft() const {
@@ -1575,18 +1764,20 @@ void App::applyDisplayGamma() {
     const auto identity = screen->identity;
     work([expected = snapshot_, milli](Driver& driver) -> WorkerResult {
         return driver.setDisplayGamma(expected, milli);
-    }, [this, key = screen->key, identity, original](const Operation& operation) {
+    }, [this, key = screen->key, identity, colorTarget = screen->colorTarget, original](const Operation& operation) {
         if (!operation.applied || !operation.snapshot.displayGamma) return;
         const bool sameSession = gammaUndo_ && gammaUndo_->display == key && gammaUndo_->identity == identity &&
-            gammaUndo_->applied == original;
-        gammaUndo_ = GammaUndo{key, identity, sameSession ? gammaUndo_->original : original, *operation.snapshot.displayGamma};
+            gammaUndo_->colorTarget == colorTarget && gammaUndo_->applied == original;
+        gammaUndo_ = GammaUndo{key, identity, colorTarget, sameSession ? gammaUndo_->original : original,
+                               *operation.snapshot.displayGamma};
     }, DisplayEdit::gamma);
 }
 
 bool App::canUndoDisplayGamma() const {
     const auto* screen = display();
     return !busy_ && screen && gammaUndo_ && screen->key == gammaUndo_->display &&
-        screen->identity == gammaUndo_->identity && snapshot_.displayGamma == gammaUndo_->applied;
+        screen->identity == gammaUndo_->identity && screen->colorMode == DisplayColorMode::sdr &&
+        screen->colorTarget == gammaUndo_->colorTarget && snapshot_.displayGamma == gammaUndo_->applied;
 }
 
 void App::undoDisplayGamma() {
@@ -1607,6 +1798,7 @@ bool App::validEdits(Edits& edits, std::wstring& reason) const {
     }
     edits.factory = snapshot_.factory;
     edits.preset = snapshot_.currentPreset;
+    edits.presetModeKnown = snapshot_.presetModeKnown;
     edits.automaticMode = snapshot_.automaticMode;
     edits.oldCurve = edits.curve = snapshot_.curve;
     auto parse = [](const std::wstring& text) -> std::optional<int> {
@@ -1689,6 +1881,21 @@ void App::preset(int value) {
     work([value, expected](Driver& driver) -> WorkerResult { return driver.setPreset(expected, value); });
 }
 
+void App::startAutoTuning(AutoTuningMode mode) {
+    const size_t index = static_cast<size_t>(static_cast<int>(mode)) - 1;
+    if (busy_ || !canStartAutoTuning(snapshot_, index)) return;
+    const auto expected = snapshot_;
+    const std::wstring name = autoTuningNames[index];
+    std::wstring prompt = L"Start " + name + L" on the selected GPU? AMD Auto Tuning can affect stability. "
+        L"Wait for the driver to finish. You can use Reset to Factory afterward.";
+    if (!draft_.empty()) prompt += L" This also discards pending edits.";
+    if (MessageBoxW(hwnd_, prompt.c_str(), L"Start Auto Tuning", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+        return;
+    draft_.clear();
+    work([mode, expected](Driver& driver) -> WorkerResult { return driver.startAutoTuning(expected, mode); });
+    notify(L"Waiting for AMD Auto Tuning to finish…");
+}
+
 std::optional<fs::path> App::fileDialog(bool save, const wchar_t* title, const wchar_t* extension, const wchar_t* filter,
                                         const wchar_t* suggestedName) {
     using Microsoft::WRL::ComPtr;
@@ -1757,11 +1964,82 @@ void App::exportProfile() {
     if (file) notify(writeProfile(*file, profile) ? L"Current driver values exported." : L"Could not write the profile.");
 }
 
+void App::exportSettings(Group group) {
+    const auto backup = captureSettings(snapshot_, group);
+    if (!backup) {
+        notify(L"No compatible settings are available to export.");
+        return;
+    }
+    if (const auto file = fileDialog(true, L"Export current settings", L"*.atsettings", L"RedOverDrive settings",
+                                     group == Group::display ? L"Display.atsettings" : L"Graphics.atsettings"))
+        notify(writeSettingsBackup(*file, *backup) ? L"Current driver settings exported." : L"Could not write the settings backup.");
+}
+
+void App::importSettings(Group group) {
+    if (busy_) return;
+    if (!draft_.empty()) {
+        notify(L"Apply or discard your pending edits before opening a backup.");
+        return;
+    }
+    const auto file = fileDialog(false, L"Review settings backup", L"*.atsettings", L"RedOverDrive settings");
+    if (!file) return;
+    const auto backup = readSettingsBackup(*file);
+    if (!backup) {
+        notify(L"Could not read the settings backup.");
+        return;
+    }
+    auto preview = previewSettingsRestore(snapshot_, group, *backup);
+    if (!preview.error.empty()) {
+        notify(std::move(preview.error));
+        return;
+    }
+    draft_ = std::move(preview.draft);
+    auto message = draft_.empty() ? std::wstring(L"No compatible changes to stage.") :
+        std::to_wstring(draft_.size()) + L" changes staged. Review and select Apply.";
+    if (preview.unavailable) message += L" Unavailable: " + std::to_wstring(preview.unavailable) + L".";
+    if (preview.inactive) message += L" Inactive: " + std::to_wstring(preview.inactive) + L".";
+    notify(std::move(message));
+    sync(false);
+}
+
 void App::exportMetrics() {
     const auto samples = history_;
     if (samples.empty()) { notify(L"No metric samples to export."); return; }
     if (const auto file = fileDialog(true, L"Export metric history", L"*.csv", L"CSV file", L"GPU-Metrics.csv"))
         notify(writeMetrics(*file, samples) ? L"Metric history exported." : L"Could not write metric history.");
+}
+
+void App::toggleMetricsLog() {
+    if (busy_) return;
+    if (!recordingGpu_.empty()) {
+        recordingGpu_.clear();
+        notify(recordedMetrics_.empty() ? L"Session log stopped before the first sample." :
+            L"Session log stopped. Select Save Session to export the samples.");
+    } else {
+        if (!device() || !recordedMetrics_.empty()) return;
+        recordingGpu_ = snapshot_.gpu;
+        notify(L"Session log started. Open Metrics to stop recording.");
+    }
+    updateTimer();
+    sync(false);
+    measure();
+}
+
+bool App::saveMetricsLog() {
+    if (recordedMetrics_.empty()) return true;
+    const bool wasRecording = !recordingGpu_.empty();
+    const auto file = fileDialog(true, L"Save metrics session", L"*.csv", L"CSV files", L"RedOverDrive-session.csv");
+    if (!file) return false;
+    if (!writeMetrics(*file, recordedMetrics_)) {
+        notify(L"Could not save the session log. The samples are still available.");
+        return false;
+    }
+    if (wasRecording) recordingGpu_.clear();
+    recordedMetrics_.clear();
+    notify(L"Session log saved.");
+    updateTimer();
+    sync(false);
+    return true;
 }
 
 void App::savePreferences(bool reset) {

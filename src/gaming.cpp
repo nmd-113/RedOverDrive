@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <ctime>
 #include <cwchar>
+#include <memory>
 
 namespace at {
 namespace {
@@ -66,30 +67,16 @@ void App::stageGameGraphics(const GameId& id) {
         notify(L"Select the GPU model that this profile was saved for.");
         return;
     }
+    const auto plan = planGameGraphics(snapshot_, graphics, gpu->key);
+    if (!plan.error.empty()) { notify(plan.error); return; }
     std::map<std::wstring, std::wstring> values;
-    bool inactive = false, unreadableUntilApplied = false;
-    for (const auto& [key, value] : graphics.values) {
-        const auto field = std::ranges::find(snapshot_.fields, key, &Field::key);
-        if (field != snapshot_.fields.end() && field->needsParent(value) && inactiveDependency(*field, &graphics.values)) {
-            inactive = true;
-            continue;
-        }
-        if (field != snapshot_.fields.end() && field->readAfterParentChange && !field->systemWide && field->accepts(value)) {
-            unreadableUntilApplied = true;
-            continue;
-        }
-        if (field == snapshot_.fields.end() || !canEditGameGraphics(*field) || !field->accepts(value)) {
-            const auto label = field == snapshot_.fields.end() ? key : field->name;
-            notify(label + L" is unavailable or out of range. Edit the saved game profile before staging.");
-            return;
-        }
-        if (*field->value != value) values.emplace(L"value/" + key, std::to_wstring(value));
-    }
+    for (const auto& change : plan.edits.fields)
+        if (change.expected != change.value) values.emplace(L"value/" + change.key, std::to_wstring(change.value));
     navigate(Page::gaming, 1);
     draft_ = std::move(values);
-    if (unreadableUntilApplied)
+    if (!plan.requiredParents.empty())
         notify(L"Apply the required settings, then review the preset again to load values the driver cannot read yet.");
-    else if (inactive)
+    else if (plan.inactive)
         notify(L"Settings with inactive parent controls were skipped. Any staged changes apply to all games.");
     else notify(draft_.empty() ? L"The selected GPU already matches this preset." :
                 L"Preset loaded for review. Apply changes the selected GPU for all games.");
@@ -140,9 +127,11 @@ void App::saveGame(const GameId& id) {
         return;
     }
     applyText(L"game-edit/note", next.note);
-    if (!next.steam) {
+    if (!next.usesLauncher()) {
         applyText(L"game-edit/arguments", next.arguments);
         applyText(L"game-edit/executable", next.target);
+        if (const auto restore = draft_.find(L"game-edit/restore-on-exit"); restore != draft_.end())
+            next.restoreGraphicsOnExit = restore->second == L"1";
         if (const auto duplicate = findGame({next.target, false}); duplicate && duplicate != index) {
             notify(L"That executable is already in your library.");
             return;
@@ -185,7 +174,8 @@ void App::saveGame(const GameId& id) {
 }
 
 void App::changeGameExecutable(const GameId& id) {
-    if (id.steam || !findGame(id) || busy_) return;
+    const auto index = findGame(id);
+    if (!index || games_[*index].usesLauncher() || busy_) return;
     const auto file = fileDialog(false, L"Choose a game executable", L"*.exe", L"Windows application");
     if (!file) return;
     if (_wcsicmp(file->extension().c_str(), L".exe") != 0) { notify(L"Choose a Windows executable."); return; }
@@ -194,6 +184,7 @@ void App::changeGameExecutable(const GameId& id) {
         return;
     }
     draft_[L"game-edit/executable"] = file->wstring();
+    draft_[L"game-edit/restore-on-exit"] = L"0";
     notify(L"Executable selected. Save to update the game profile.");
     sync(false);
 }
@@ -220,26 +211,45 @@ void App::copyGamePath(const std::wstring& path) {
     notify(copied ? L"Executable path copied." : L"Could not copy the path.");
 }
 
-void App::discoverGames() {
+void App::discoverGames(bool allStores) {
     if (libraryUnreadable_) { notify(L"The game library file could not be read. Its contents were preserved."); return; }
     if (searchingGames_) return;
     searchingGames_ = true;
     sync(false);
-    worker_->run([](Driver&) -> WorkerResult { return scanSteam(); }, [this](WorkerResult result) {
-        auto found = std::get<std::vector<Game>>(std::move(result));
-        size_t inserted = 0;
-        for (auto& game : found) {
-            if (games_.size() >= 1000) break;
-            if (!findGame({game.target, true})) { games_.push_back(std::move(game)); ++inserted; }
+    worker_->run([allStores](Driver&) -> WorkerResult { return allStores ? scanInstalledGames() : scanSteam(); },
+        [this, allStores](WorkerResult result) {
+        auto found = std::get<GameScanResult>(std::move(result));
+        auto updated = games_;
+        const auto removed = std::erase_if(updated, [](const Game& row) {
+            return row.steam && row.target == steamCommonRedistributables && !row.graphics &&
+                row.note.empty() && row.arguments.empty() && !row.lastLaunch &&
+                row.name == L"Steamworks Common Redistributables";
+        });
+        const auto selected = selectedGame_ ? std::ranges::find_if(updated, [&](const Game& row) {
+            return row.steam == selectedGame_->steam && sameTarget(row.target, selectedGame_->target);
+        }) : updated.end();
+        const auto selectedIndex = static_cast<size_t>(selected - updated.begin());
+        const bool hadSelected = selected != updated.end();
+        const auto changes = mergeDiscoveredGames(updated, std::move(found.games));
+        const bool edited = changes.added || changes.relocated || removed;
+        const bool saved = !edited || writeLibrary(localFile(L"games.atdata"), updated);
+        if (saved && edited) {
+            if (hadSelected) selectedGame_->target = updated[selectedIndex].target;
+            games_ = std::move(updated);
         }
-        const bool saved = writeLibrary(localFile(L"games.atdata"), games_);
-        if (!saved) games_.resize(games_.size() - inserted);
         searchingGames_ = false;
         scanned_ = true;
         if (page_ == Page::gaming && tab_ == 0) {
-            notify(saved ? std::to_wstring(inserted) + L" new Steam games found." : L"Could not save library.");
+            auto message = std::move(found.diagnostic);
+            if (message.empty() || changes.added) {
+                if (!message.empty()) message += L" ";
+                message += std::to_wstring(changes.added) + (allStores ? L" new games found." : L" new Steam games found.");
+            }
+            if (changes.relocated) message += L" Updated " + std::to_wstring(changes.relocated) + L" moved games.";
+            if (saved && removed) message += L" Removed the Steamworks system entry.";
+            notify(saved ? std::move(message) : L"Could not save library.");
             sync(false);
-        }
+        } else if (saved && changes.relocated) sync(false);
     });
 }
 
@@ -262,28 +272,279 @@ void App::addGame() {
 
 void App::launchGame(const GameId& id) {
     const auto index = findGame(id);
-    if (!index) return;
-    if (page_ == Page::gaming && tab_ == 2 && !draft_.empty()) {
+    if (!index || busy_) return;
+    if (!draft_.empty()) {
         notify(L"Save or discard the profile edits before launching.");
         return;
     }
     const auto game = games_[*index];
     const auto path = fs::path(game.target);
     std::error_code error;
-    if (!game.steam && !fs::is_regular_file(path, error)) {
+    if (!game.usesLauncher() && !fs::is_regular_file(path, error)) {
         showGameProfile(id);
         notify(L"The executable is missing. Choose its new location in the profile.");
         return;
     }
-    const auto target = game.steam ? L"steam://rungameid/" + game.target : game.target;
-    const auto folder = path.parent_path();
-    const wchar_t* args = game.steam || game.arguments.empty() ? nullptr : game.arguments.c_str();
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", target.c_str(), args,
-        game.steam ? nullptr : folder.c_str(), SW_SHOWNORMAL)) <= 32) { notify(L"Could not launch the game."); return; }
-    if (const auto launched = findGame(id)) games_[*launched].lastLaunch = static_cast<std::int64_t>(std::time(nullptr));
-    const bool saved = writeLibrary(localFile(L"games.atdata"), games_);
-    notify(saved ? L"Game launch requested." : L"Game launch requested. Could not save launch history.");
+    if (!game.graphics || game.graphics->values.empty()) {
+        bool launched{};
+        notify(requestGameLaunch(game, launched));
+        sync(false);
+        return;
+    }
+
+    if (!gameGraphicsRestore_.empty()) {
+        notify(L"Restore previous graphics or keep the current settings before applying another game preset.");
+        return;
+    }
+    const auto* gpu = device();
+    if (!gpu || gpu->modelKey != game.graphics->gpuModel) {
+        notify(L"Select the GPU model that this profile was saved for before launching.");
+        return;
+    }
+    busy_ = true;
+    const auto targetLabel = gpuLabel(*gpu);
+    notify(L"Applying and verifying the preset on " + targetLabel + L"…");
+    sync();
+    updateTimer();
+    auto applied = std::make_shared<std::vector<Edits>>();
+    worker_->run([graphics = *game.graphics, gpu = gpu->key, display = snapshot_.display, applied](Driver& driver) -> WorkerResult {
+        return applyGameGraphics(driver, graphics, gpu, display, *applied);
+    }, [this, game, applied, targetLabel](WorkerResult result) {
+        auto operation = std::get<Operation>(std::move(result));
+        bool launched = false;
+        if (operation.applied) {
+            const bool trackExit = !game.usesLauncher() && game.restoreGraphicsOnExit && !applied->empty();
+            const auto outcome = requestGameLaunch(game, launched, trackExit ? &trackedGameProcess_ : nullptr);
+            operation.message = outcome + L" Preset verified on " + targetLabel + L". " + operation.message;
+            if (launched && trackExit && (!trackedGameProcess_ || !SetTimer(hwnd_, gameExitTimer, 750, nullptr))) {
+                stopTrackingGameProcess();
+                operation.message = L"Game started. Use Restore Previous Graphics because its process could not be tracked.";
+            }
+            if (!launched && !applied->empty()) {
+                notify(L"Game launch failed. Restoring previous graphics…");
+                worker_->run([applied](Driver& driver) -> WorkerResult {
+                    return restoreGameGraphics(driver, *applied);
+                }, [this, applied](WorkerResult restored) {
+                    auto recovery = std::get<Operation>(std::move(restored));
+                    gameGraphicsRestore_ = std::move(*applied);
+                    notify(L"Game launch failed. " + recovery.message);
+                    accept(std::move(recovery.snapshot));
+                });
+                return;
+            }
+        } else {
+            operation.message = L"Game not launched. " + operation.message;
+        }
+        gameGraphicsRestore_ = std::move(*applied);
+        notify(std::move(operation.message));
+        accept(std::move(operation.snapshot));
+    });
+}
+
+App::GameGraphicsPlan App::planGameGraphics(const Snapshot& snapshot, const GameGraphicsProfile& graphics,
+                                            const std::wstring& gpu) {
+        GameGraphicsPlan result;
+        result.edits.gpu = gpu;
+        result.edits.display = snapshot.display;
+        const auto device = std::ranges::find(snapshot.devices, gpu, &Device::key);
+        if (snapshot.gpu != gpu || device == snapshot.devices.end() || device->modelKey != graphics.gpuModel) {
+            result.error = L"The selected GPU is no longer available for this preset.";
+            return result;
+        }
+        for (const auto& [key, value] : graphics.values) {
+            const auto field = std::ranges::find(snapshot.fields, key, &Field::key);
+            if (field != snapshot.fields.end() && field->needsParent(value)) {
+                const auto saved = graphics.values.find(field->dependency.parent);
+                const auto parent = std::ranges::find(snapshot.fields, field->dependency.parent, &Field::key);
+                auto parentValue = parent == snapshot.fields.end() ? std::nullopt : parent->value;
+                if (saved != graphics.values.end()) parentValue = saved->second;
+                if (parentValue && !field->dependency.allows(parentValue)) {
+                    if (saved != graphics.values.end()) { result.inactive = true; continue; }
+                    result.error = L"Include the required setting for " + field->name + L" in the preset or enable it in Global Graphics.";
+                    return result;
+                }
+                if (parentValue && field->readAfterParentChange && !field->readOnly && !field->systemWide &&
+                    field->group == Group::graphics && field->accepts(value)) {
+                    result.requiredParents.insert(field->dependency.parent);
+                    continue;
+                }
+                if (!parentValue) {
+                    result.error = L"The setting required by " + field->name + L" could not be read.";
+                    return result;
+                }
+            }
+            if (field == snapshot.fields.end() || !canEditGameGraphics(*field) || !field->accepts(value)) {
+                const auto& label = field == snapshot.fields.end() ? key : field->name;
+                result.error = label + L" is unavailable or out of range. Edit the saved game profile.";
+                return result;
+            }
+            result.edits.fields.push_back({key, *field->value, value});
+        }
+        return result;
+}
+
+Operation App::applyGameGraphics(Driver& driver, const GameGraphicsProfile& graphics,
+                                 const std::wstring& gpu, const std::wstring& display,
+                                 std::vector<Edits>& applied) {
+    const auto applyPhase = [&](const Edits& edits) {
+        auto result = driver.apply(edits);
+        if (result.applied) {
+            auto changes = edits;
+            std::erase_if(changes.fields, [](const Change& change) { return change.expected == change.value; });
+            if (!changes.fields.empty()) applied.push_back(std::move(changes));
+            if (result.snapshot.gpu != gpu) {
+                result.applied = false;
+                result.message = L"The selected GPU was lost before the preset could be verified.";
+            }
+        }
+        return result;
+    };
+    const auto applyPlan = [&](Snapshot current, const GameGraphicsPlan& ready) -> Operation {
+        if (!ready.error.empty()) return {std::move(current), ready.error};
+        if (!ready.requiredParents.empty())
+            return {std::move(current), L"Some saved graphics settings are still unreadable after enabling their required settings."};
+        if (std::ranges::none_of(ready.edits.fields, [](const Change& change) { return change.expected != change.value; }))
+            return {std::move(current), ready.inactive ? L"Inactive preset values were skipped." : L"No graphics changes needed.", true};
+        auto result = applyPhase(ready.edits);
+        if (result.applied && ready.inactive) result.message += L" Inactive preset values were skipped.";
+        return result;
+    };
+
+    auto current = driver.refresh(gpu, display);
+    const auto initial = planGameGraphics(current, graphics, gpu);
+    if (!initial.error.empty() || initial.requiredParents.empty()) return applyPlan(std::move(current), initial);
+    auto parents = initial.edits;
+    const bool enablingChill = initial.requiredParents.contains(L"chill");
+    const bool enablingBoost = initial.requiredParents.contains(L"boost");
+    std::erase_if(parents.fields, [&](const Change& change) {
+        const bool clearsConflict = change.value == 0 &&
+            ((enablingChill && (change.key == L"anti-lag" || change.key == L"boost")) ||
+             (enablingBoost && change.key == L"chill"));
+        return change.value == change.expected ||
+            (!initial.requiredParents.contains(change.key) && !clearsConflict);
+    });
+    for (const auto& key : initial.requiredParents)
+        if (std::ranges::find(parents.fields, key, &Change::key) == parents.fields.end())
+            return {std::move(current), L"Some saved graphics settings require a driver setting that could not be applied."};
+    auto prepared = applyPhase(parents);
+    if (!prepared.applied) return prepared;
+
+    const auto remaining = planGameGraphics(prepared.snapshot, graphics, gpu);
+    auto result = applyPlan(std::move(prepared.snapshot), remaining);
+    if (result.applied) return result;
+
+    auto restored = restoreGameGraphics(driver, applied);
+    const bool verified = restored.applied && std::ranges::all_of(current.fields, [&](const Field& original) {
+        if (original.group != Group::graphics || !original.value) return true;
+        const auto field = std::ranges::find(restored.snapshot.fields, original.key, &Field::key);
+        return field != restored.snapshot.fields.end() && field->value == original.value;
+    });
+    result.snapshot = std::move(restored.snapshot);
+    result.message += verified ? L" Previous readable graphics settings verified." :
+        L" Some previous graphics settings could not be verified after restoring the required settings.";
+    return result;
+}
+
+Operation App::restoreGameGraphics(Driver& driver, std::vector<Edits>& applied) {
+    auto current = driver.refresh(applied.back().gpu, applied.back().display);
+    const auto& gpu = applied.back().gpu;
+    if (current.gpu != gpu) return {std::move(current), L"The previous GPU is unavailable. No settings were restored."};
+
+    // Verify the final state of the complete operation before any rollback writes.
+    std::map<std::wstring, int> expected;
+    for (const auto& phase : applied)
+        for (const auto& change : phase.fields) expected[change.key] = change.value;
+    for (const auto& [key, value] : expected) {
+        const auto field = std::ranges::find(current.fields, key, &Field::key);
+        if (field == current.fields.end() || field->value != value)
+            return {std::move(current), L"Graphics state changed externally. The previous settings were not restored."};
+    }
+    while (!applied.empty()) {
+        auto undo = applied.back();
+        for (auto& change : undo.fields) std::swap(change.expected, change.value);
+        auto result = driver.apply(undo);
+        if (!result.applied)
+            return {std::move(result.snapshot), L"Graphics restoration incomplete. " + result.message};
+        current = std::move(result.snapshot);
+        applied.pop_back();
+    }
+    return {std::move(current), L"Previous graphics settings restored and verified.", true};
+}
+
+void App::restorePreviousGameGraphics() {
+    if (busy_ || gameGraphicsRestore_.empty() || !draft_.empty()) return;
+    if (snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
+        notify(L"Select the GPU used by the game preset before restoring.");
+        return;
+    }
+    stopTrackingGameProcess();
+    auto applied = std::make_shared<std::vector<Edits>>(gameGraphicsRestore_);
+    work([applied](Driver& driver) -> WorkerResult { return restoreGameGraphics(driver, *applied); },
+         [this, applied](const Operation&) { gameGraphicsRestore_ = std::move(*applied); });
+}
+
+void App::stopTrackingGameProcess() {
+    if (!trackedGameProcess_) return;
+    if (hwnd_) KillTimer(hwnd_, gameExitTimer);
+    CloseHandle(trackedGameProcess_);
+    trackedGameProcess_ = nullptr;
+}
+
+void App::checkGameProcess() {
+    if (!trackedGameProcess_) return;
+    const auto state = WaitForSingleObject(trackedGameProcess_, 0);
+    if (state == WAIT_TIMEOUT) return;
+    stopTrackingGameProcess();
+    if (state != WAIT_OBJECT_0) {
+        notify(L"The game process could not be tracked. Restore previous graphics from Gaming.");
+    } else if (busy_ || !draft_.empty() || gameGraphicsRestore_.empty() ||
+               snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
+        notify(L"The game exited. Restore previous graphics from Gaming when the original GPU is selected and edits are clear.");
+    } else {
+        restorePreviousGameGraphics();
+        return;
+    }
     sync(false);
+}
+
+std::wstring App::requestGameLaunch(const Game& game, bool& launched, HANDLE* process) {
+    if (game.usesLauncher()) {
+        auto target = L"steam://rungameid/" + game.target;
+        if (!game.steam) {
+            if (!validEpicId(game.storeId)) return L"The Epic launch identifier is invalid.";
+            target = L"com.epicgames.launcher://apps/";
+            for (const auto c : game.storeId) {
+                if (c == L':') target += L"%3A";
+                else target += c;
+            }
+            target += L"?action=launch&silent=true";
+        }
+        SHELLEXECUTEINFOW request{sizeof(request)};
+        request.fMask = SEE_MASK_FLAG_NO_UI;
+        request.hwnd = hwnd_;
+        request.lpVerb = L"open";
+        request.lpFile = target.c_str();
+        request.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&request)) return L"Windows could not open " + std::wstring(game.sourceName()) + L".";
+    } else {
+        const auto folder = fs::path(game.target).parent_path();
+        auto command = L"\"" + game.target + L"\"";
+        if (!game.arguments.empty()) command += L" " + game.arguments;
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(game.target.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                            nullptr, folder.c_str(), &startup, &child))
+            return L"Could not launch the game (Windows error " + std::to_wstring(GetLastError()) + L").";
+        CloseHandle(child.hThread);
+        if (process) *process = child.hProcess;
+        else CloseHandle(child.hProcess);
+    }
+    launched = true;
+    if (const auto index = findGame({game.target, game.steam}))
+        games_[*index].lastLaunch = static_cast<std::int64_t>(std::time(nullptr));
+    const bool saved = writeLibrary(localFile(L"games.atdata"), games_);
+    const std::wstring outcome = game.usesLauncher() ? std::wstring(game.sourceName()) + L" launch requested." : L"Game started.";
+    return saved ? outcome : outcome + L" Could not save launch history.";
 }
 
 void App::removeGame(const GameId& id) {
@@ -303,6 +564,9 @@ void App::removeGame(const GameId& id) {
 }
 
 void App::updateGameGraphicsActions() {
+    for (const auto* key : {L"restore-game-graphics", L"keep-game-graphics"})
+        if (const auto action = controls_.find(key); action != controls_.end())
+            EnableWindow(action->second.hwnd, !busy_ && draft_.empty());
     if (!gameProfilePage()) return;
     const auto index = findGame(*selectedGame_);
     if (!index) return;
@@ -322,76 +586,52 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
     const GameId id{game.target, game.steam};
     const auto stagedPath = draft_.find(L"game-edit/executable");
     const auto path = stagedPath == draft_.end() ? game.target : stagedPath->second;
-    const int metadataHeight = game.steam ? 202 : 310;
-    const int columnWidth = (w - 50) / 2;
+    const int headerY = y;
     if (c) {
-        c->panel(margin, y, w, metadataHeight);
-        c->text(game.name, margin + 18, y + 9, w - 120, 35, Face::section);
-        c->text(game.steam ? L"Steam app " + game.target : path, margin + 18, y + 47, w - 36, 24, Face::secondary, Color::muted,
+        c->panel(margin, y, w, 69);
+        c->text(game.name, margin + 18, y + 8, w - 252, 34, Face::section);
+        c->text(game.steam ? L"Steam app " + game.target : path, margin + 18, y + 42, w - 36, 20, Face::secondary, Color::muted,
                 game.steam ? DT_LEFT : DT_PATH_ELLIPSIS);
-        c->text(L"Display name", margin + 18, y + 82, columnWidth, 22, Face::label);
-        c->text(L"Profile note", margin + 32 + columnWidth, y + 82, columnWidth, 22, Face::label);
-        if (!game.steam) {
-            c->text(L"Launch arguments", margin + 18, y + 136, w - 36, 22, Face::label);
-        }
-    }
-    auto gameEdit = [&](const wchar_t* key, const wchar_t* label, const std::wstring& value, int x, int row, int width) {
-        const auto staged = draft_.find(key);
-        edit(key, label, staged == draft_.end() ? value : staged->second, x, y + row, width, value);
-    };
-    gameEdit(L"game-edit/name", L"Display name", game.name, margin + 18, 103, columnWidth);
-    gameEdit(L"game-edit/note", L"Profile note", game.note, margin + 32 + columnWidth, 103, columnWidth);
-    if (!game.steam) {
-        gameEdit(L"game-edit/arguments", L"Launch arguments", game.arguments, margin + 18, 159, w - 36);
-        constexpr int toolGap = 8, executableWidth = 162, copyWidth = 144;
-        const int exeX = margin + 18, copyX = exeX + executableWidth + toolGap, graphicsX = copyX + copyWidth + toolGap;
-        button(L"game-exe", L"Change Executable", exeX, y + 197, executableWidth, 34,
-            [this, id] { changeGameExecutable(id); }, Style::normal, !busy_, Glyph::folder);
-        button(L"game-copy-path", L"Copy EXE Path", copyX, y + 197, copyWidth, 34,
-            [this, path] { copyGamePath(path); }, Style::normal, true, Glyph::copy);
-        button(L"windows-graphics", L"Windows Graphics Settings", graphicsX, y + 197, std::min(224, margin + w - 18 - graphicsX), 34,
-            [this] { openPath(L"ms-settings:display-advancedgraphics"); }, Style::normal, true, Glyph::monitor);
     }
     button(L"game-play", L"Launch", margin + w - 104, y + 13, 86, 32,
-        [this, id] { launchGame(id); }, Style::normal, true, Glyph::play);
-    button(L"game-remove", L"Remove Game", margin + 18, y + metadataHeight - 48, 136, 32,
-        [this, id] { removeGame(id); }, Style::normal, !busy_, Glyph::trash);
-    y += metadataHeight + 20;
+        [this, id] { launchGame(id); }, Style::accent, !busy_, Glyph::play);
+    y += 81;
 
     const auto graphics = gameGraphicsBase(game);
     const auto* gpu = device();
     const bool matching = gpu && !gpu->modelKey.empty() && (!graphics || graphics->gpuModel == gpu->modelKey);
     const bool canCapture = gpu && !gpu->modelKey.empty() && std::ranges::any_of(snapshot_.fields, canEditGameGraphics);
     if (c) {
-        c->panel(margin, y, w, 202);
-        c->text(L"Graphics preset", margin + 18, y + 8, w - 36, 32, Face::section);
-        c->text(L"Automatic settings on launch: Unavailable", margin + 18, y + 44, w - 36, 22, Face::label, Color::muted);
-        c->paragraph(L"Review Preset opens Global Graphics. Apply there changes the selected GPU for all games.",
-            margin + 18, y + 72, w - 36, 38, Face::body, Color::muted);
+        c->panel(margin, y, w, 177);
+        c->text(L"Graphics preset", margin + 18, y + 7, w - 36, 29, Face::section);
+        c->text(matching ? L"Launch target: " + gpuLabel(*gpu) : L"Select a compatible GPU for Launch",
+                margin + 18, y + 36, w - 36, 21, Face::label, Color::muted);
+        c->paragraph(L"The preset applies to this GPU before launch. The game and Windows determine which GPU renders it.",
+            margin + 18, y + 57, w - 36, 37, Face::body, Color::muted);
         const auto status = graphics ? L"Preset for " + (graphics->gpuName.empty() ? graphics->gpuModel : graphics->gpuName) :
             canCapture ? L"Edit a setting or select + to include its current GPU value." :
                 L"Select a supported GPU to create a preset.";
-        c->paragraph(status, margin + 18, y + 114, w - 36, 36, Face::secondary, Color::muted);
+        c->paragraph(status, margin + 18, y + 95, w - 36, 31, Face::secondary, Color::muted);
     }
-    button(L"game-stage-graphics", L"Review Preset", margin + 18, y + 153, 128, 33,
+    button(L"game-stage-graphics", L"Review Preset", margin + 18, y + 130, 128, 33,
         [this, id] { stageGameGraphics(id); }, Style::accent, !busy_ && draft_.empty() && matching && game.graphics.has_value());
-    button(L"game-capture-graphics", L"Copy Current Settings", margin + 154, y + 153, 190, 33,
+    button(L"game-capture-graphics", L"Copy Current Settings", margin + 154, y + 130, 190, 33,
         [this, id] { captureGameGraphics(id); }, Style::normal, !busy_ && canCapture, Glyph::copy);
-    button(L"game-clear-graphics", L"Clear Preset", margin + 352, y + 153, 114, 33, [this] {
+    button(L"game-clear-graphics", L"Clear Preset", margin + 352, y + 130, 114, 33, [this] {
         std::erase_if(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); });
         draft_[graphicsDraftMode] = L"clear";
         notify(L"Preset cleared in the editor. Select Save Profile to keep this change.");
         sync(false);
     }, Style::normal, !busy_ && (graphics.has_value() ||
         std::ranges::any_of(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); })));
-    y += 216;
+    y += 191;
 
     if (graphics && c && !matching)
-        c->text(L"Select this profile's GPU model to edit or stage the saved values.", margin, y, w, 22, Face::secondary, Color::muted);
+        c->text(L"Select this profile's GPU model to edit the preset or launch the game.", margin, y, w, 22, Face::secondary, Color::muted);
     if (graphics && !matching) y += 27;
     if (matching && canCapture) {
         const std::map<std::wstring, int> empty;
-        y = fieldRows(c, Group::graphics, y, w, graphics ? &graphics->values : &empty);
+        y = graphicsRows(c, y, w, graphics ? &graphics->values : &empty);
     }
     if (graphics) for (const auto& [field, value] : graphics->values) {
         const auto supported = std::ranges::find(snapshot_.fields, field, &Field::key);
@@ -413,23 +653,123 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
         }, Style::clearValue, !busy_);
         y += 61;
     }
-    return y + 18;
+    button(L"game-details-link", L"Game Details", margin + w - 224, headerY + 13, 112, 32,
+        [this, target = y] { jumpToSection(target); }, Style::normal);
+    const int metadataHeight = !game.usesLauncher() ? 318 : game.source == GameSource::epic ? 195 : 143;
+    const int columnWidth = (w - 50) / 2;
+    if (c) {
+        c->panel(margin, y, w, metadataHeight);
+        c->text(L"Game details", margin + 18, y + 8, w - 36, 32, Face::section);
+        c->text(L"Display name", margin + 18, y + 42, columnWidth, 22, Face::label);
+        c->text(L"Profile note", margin + 32 + columnWidth, y + 42, columnWidth, 22, Face::label);
+        if (!game.usesLauncher())
+            c->text(L"Launch arguments", margin + 18, y + 96, w - 36, 22, Face::label);
+    }
+    auto gameEdit = [&](const wchar_t* key, const wchar_t* label, const std::wstring& value, int x, int row, int width) {
+        const auto staged = draft_.find(key);
+        edit(key, label, staged == draft_.end() ? value : staged->second, x, y + row, width, value);
+    };
+    gameEdit(L"game-edit/name", L"Display name", game.name, margin + 18, 63, columnWidth);
+    gameEdit(L"game-edit/note", L"Profile note", game.note, margin + 32 + columnWidth, 63, columnWidth);
+    if (!game.usesLauncher()) {
+        gameEdit(L"game-edit/arguments", L"Launch arguments", game.arguments, margin + 18, 119, w - 36);
+        button(L"game-exe", L"Change Executable", margin + 18, y + 157, 162, 34,
+            [this, id] { changeGameExecutable(id); }, Style::normal, !busy_, Glyph::folder);
+        const auto stagedRestore = draft_.find(L"game-edit/restore-on-exit");
+        const bool restoreOnExit = stagedRestore == draft_.end() ? game.restoreGraphicsOnExit : stagedRestore->second == L"1";
+        if (c) {
+            c->text(L"Restore graphics when this executable exits", margin + 18, y + 202, w - 94, 24, Face::label);
+            c->text(L"Use manual restore for launchers that start a separate game process.", margin + 18, y + 227, w - 36,
+                    24, Face::secondary, Color::muted);
+        }
+        button(L"game-restore-on-exit", restoreOnExit ? L"Restore graphics on exit enabled" : L"Restore graphics on exit disabled",
+            margin + w - 64, y + 199, 46, 34, [this, restoreOnExit, original = game.restoreGraphicsOnExit] {
+                const bool next = !restoreOnExit;
+                if (next == original && !draft_.contains(L"game-edit/executable")) {
+                    draft_.erase(L"game-edit/restore-on-exit");
+                } else {
+                    draft_[L"game-edit/restore-on-exit"] = next ? L"1" : L"0";
+                }
+                sync(false);
+            }, restoreOnExit ? Style::toggleOn : Style::toggle, !busy_ && !libraryUnreadable_);
+    }
+    if (!game.usesLauncher() || game.source == GameSource::epic) {
+        const bool local = !game.usesLauncher();
+        const int toolsY = y + (local ? 157 : 105);
+        const int copyX = margin + (local ? 188 : 18), graphicsX = copyX + 152;
+        button(L"game-copy-path", L"Copy EXE Path", copyX, toolsY, 144, 34,
+            [this, path] { copyGamePath(path); }, Style::normal, true, Glyph::copy);
+        button(L"windows-graphics", L"Windows Graphics Settings", graphicsX, toolsY, std::min(224, margin + w - 18 - graphicsX), 34,
+            [this] { openPath(L"ms-settings:display-advancedgraphics"); }, Style::normal, true, Glyph::monitor);
+    }
+    button(L"game-remove", L"Remove Game", margin + 18, y + metadataHeight - 44, 136, 32,
+        [this, id] { removeGame(id); }, Style::normal, !busy_, Glyph::trash);
+    return y + metadataHeight + 18;
+}
+
+void App::resetShaderCache() {
+    const auto* gpu = device();
+    if (busy_ || !gpu || snapshot_.shaderCache.supported != true) return;
+    if (!draft_.empty()) {
+        notify(L"Apply or discard your pending graphics edits before resetting the shader cache.");
+        return;
+    }
+    const auto key = gpu->key;
+    const auto displayKey = snapshot_.display;
+    const auto question = L"Clear the AMD shader cache for " + gpuLabel(*gpu, true) + L"?\n\n"
+        L"Games may take longer to load or stutter while rebuilding shaders. The cache contents cannot be restored.";
+    if (MessageBoxW(hwnd_, question.c_str(), L"Reset Shader Cache", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    if (busy_ || snapshot_.gpu != key || !draft_.empty()) return;
+    work([key, displayKey](Driver& driver) -> WorkerResult { return driver.resetShaderCache(key, displayKey); });
 }
 
 int App::gaming(const Canvas* c, int width) {
     const int w = width - margin * 2;
     int y = title(c, L"Gaming", width);
+    button(L"gaming-display", L"Display Settings", margin + w - 140, y, 140, 36,
+        [this] { navigate(Page::settings, 1); }, Style::normal, true, Glyph::monitor);
     y = tabs(c, gameProfilePage() ? std::vector<std::wstring>{L"Game Library", L"Global Graphics", L"Game Profile"} :
         std::vector<std::wstring>{L"Game Library", L"Global Graphics"}, y, width);
+    if (!gameGraphicsRestore_.empty()) {
+        const auto available = !busy_ && draft_.empty();
+        if (c) c->text(trackedGameProcess_ ? L"Previous graphics will be restored when the game executable exits." :
+                        L"Previous graphics settings are available for this session.", margin, y, w, 23,
+                       Face::body, Color::muted);
+        button(L"restore-game-graphics", L"Restore Previous Graphics", margin, y + 26, 192, 34,
+            [this] { restorePreviousGameGraphics(); }, Style::normal, available);
+        button(L"keep-game-graphics", L"Keep Current Graphics", margin + 200, y + 26, 165, 34, [this] {
+            if (busy_ || !draft_.empty()) return;
+            stopTrackingGameProcess();
+            gameGraphicsRestore_.clear();
+            notify(L"Current graphics settings kept.");
+            sync(false);
+        }, Style::normal, available);
+        y += 72;
+    }
     if (tab_ == 1) {
-        if (c) c->text(L"Applies to the selected GPU unless marked otherwise", margin, y, w, 23, Face::body, Color::muted);
-        return fieldRows(c, Group::graphics, y + 30, w) + 10;
+        quickProfilesButton(margin, y, 137, false);
+        button(L"graphics-backup", L"Export Settings", margin + w - 270, y, 128, 33,
+            [this] { exportSettings(Group::graphics); }, Style::normal, !busy_ && device(), Glyph::exportFile);
+        button(L"graphics-restore", L"Review Backup", margin + w - 134, y, 134, 33,
+            [this] { importSettings(Group::graphics); }, Style::normal, !busy_ && device(), Glyph::importFile);
+        y = graphicsRows(c, y + 48, w);
+        const auto cacheAvailable = snapshot_.shaderCache.supported == true;
+        if (c) {
+            c->panel(margin, y, w, 62);
+            c->text(L"Shader cache", margin + 18, y + 7, w - 215, 23, Face::label);
+            c->text(cacheAvailable ? L"Clear stored shaders if games have rendering issues." :
+                L"Reset unavailable on the selected GPU.", margin + 18, y + 29, w - 215, 24, Face::secondary, Color::muted);
+        }
+        button(L"shader-cache-reset", L"Reset Shader Cache", margin + w - 184, y + 14, 166, 34,
+            [this] { resetShaderCache(); }, Style::normal, !busy_ && device() && cacheAvailable, Glyph::trash);
+        return y + 78;
     }
     if (gameProfilePage())
         if (const auto index = findGame(*selectedGame_)) return gameProfile(c, games_[*index], y, w);
-    if (c) c->text(searchingGames_ ? L"Scanning Steam libraries…" : std::to_wstring(games_.size()) +
+    if (c) c->text(searchingGames_ ? L"Scanning games…" : std::to_wstring(games_.size()) +
         (games_.size() == 1 ? L" game" : L" games"), margin, y, w - 265, 36, Face::label, Color::muted);
-    button(L"steam", L"Scan Steam", margin + w - 250, y, 122, 36, [this] { discoverGames(); },
+    button(L"scan-games", L"Scan Games", margin + w - 250, y, 122, 36, [this] { discoverGames(true); },
         Style::normal, !searchingGames_ && !libraryUnreadable_, Glyph::search);
     button(L"add-game", L"Add Game", margin + w - 116, y, 116, 36,
         [this] { addGame(); }, Style::accent, !libraryUnreadable_, Glyph::plus);
@@ -440,7 +780,7 @@ int App::gaming(const Canvas* c, int width) {
             c->text(libraryUnreadable_ ? L"Game library could not be read" : L"No games in your library",
                 margin + 18, y + 18, w - 36, 30, Face::section);
             c->text(libraryUnreadable_ ? L"The existing file was preserved. Open the data folder in Settings." :
-                L"Scan a Steam library or add a Windows executable.", margin + 18, y + 55, w - 36, 28, Face::body, Color::muted);
+                L"Scan Steam, Epic Games and GOG, or add an executable.", margin + 18, y + 55, w - 36, 28, Face::body, Color::muted);
         }
         return y + 143;
     }
@@ -466,7 +806,7 @@ int App::gaming(const Canvas* c, int width) {
             c->panel(margin, y, w, 65);
             c->icon(Glyph::gamepad, margin + 18, y + 22, 21, Color::accent);
             c->text(game.name, margin + 52, y + 9, w - 274, 24, Face::label);
-            const std::wstring detail = game.steam ? L"Steam" : L"Local executable";
+            const std::wstring detail(game.sourceName());
             c->text(game.graphics ? detail + L"   ·   Graphics preset saved" : detail, margin + 52,
                 y + 33, w - 274, 20, Face::secondary, Color::muted);
         }
@@ -475,7 +815,7 @@ int App::gaming(const Canvas* c, int width) {
             button(L"game-profile/" + std::to_wstring(i), L"Profile", margin + w - 200, y + 16, 86, 33,
                 [this, id] { showGameProfile(id); }, Style::normal, true, Glyph::sliders);
             button(L"game-launch/" + std::to_wstring(i), L"Launch", margin + w - 105, y + 16, 86, 33,
-                [this, id] { launchGame(id); }, Style::normal, true, Glyph::play);
+                [this, id] { launchGame(id); }, Style::normal, !busy_, Glyph::play);
         }
         y += 75;
     }

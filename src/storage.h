@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.h"
+#include "settings_backup.h"
 #include <deque>
 #include <filesystem>
 
@@ -17,6 +18,7 @@ struct Preferences {
     bool pauseInBackground{};
     bool scanSteamOnOpen{true};
     StartPage startPage{};
+    std::wstring preferredGpu;
 };
 
 struct GameGraphicsProfile {
@@ -25,13 +27,37 @@ struct GameGraphicsProfile {
     bool operator==(const GameGraphicsProfile&) const = default;
 };
 
+enum class GameSource { local, epic, gog };
+
 struct Game {
     std::wstring name, target, note;
     std::int64_t lastLaunch{};
     bool steam{};
     std::wstring arguments;
     std::optional<GameGraphicsProfile> graphics;
+    bool restoreGraphicsOnExit{};
+    GameSource source{};
+    std::wstring storeId;
+    bool usesLauncher() const { return steam || source == GameSource::epic; }
+    std::wstring_view sourceName() const {
+        if (steam) return L"Steam";
+        if (source == GameSource::epic) return L"Epic Games";
+        if (source == GameSource::gog) return L"GOG";
+        return L"Local executable";
+    }
 };
+
+struct GameScanResult {
+    std::vector<Game> games;
+    std::wstring diagnostic;
+    bool partial{};
+};
+
+struct GameScanChanges {
+    size_t added{}, relocated{};
+};
+
+inline constexpr std::wstring_view steamCommonRedistributables = L"228980";
 
 fs::path dataFolder();
 fs::path dataFolder(const fs::path& localAppData);
@@ -42,9 +68,14 @@ Preferences readPreferences(const fs::path& file, bool* unreadable = nullptr);
 bool writePreferences(const fs::path& file, const Preferences& prefs);
 std::vector<Game> readLibrary(const fs::path& file, bool* unreadable = nullptr);
 bool writeLibrary(const fs::path& file, const std::vector<Game>& games);
-std::vector<Game> scanSteam();
+bool validEpicId(std::wstring_view id);
+GameScanResult scanSteam();
+GameScanResult scanInstalledGames();
+GameScanChanges mergeDiscoveredGames(std::vector<Game>& library, std::vector<Game> discovered);
 std::optional<Profile> readProfile(const fs::path& file);
 bool writeProfile(const fs::path& file, const Profile& profile);
+std::optional<SettingsBackup> readSettingsBackup(const fs::path& file);
+bool writeSettingsBackup(const fs::path& file, const SettingsBackup& backup);
 bool writeMetrics(const fs::path& file, const std::deque<Metrics>& history);
 std::wstring widen(const char* value);
 

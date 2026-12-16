@@ -1,8 +1,11 @@
 #include "driver.h"
+#include "auto_tuning.h"
+#include "display_color.h"
 #include "storage.h"
 #include "transaction.h"
 
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <ADLXVersion.h>
 #include <ADLX.h>
 #include <I3DSettings.h>
@@ -27,7 +30,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <set>
+#include <thread>
+#include <tuple>
 #include <utility>
 
 namespace at {
@@ -36,6 +42,15 @@ using namespace adlx;
 
 bool ok(ADLX_RESULT result) { return ADLX_SUCCEEDED(result); }
 int resultCode(ADLX_RESULT result) { return ok(result) ? 0 : static_cast<int>(result); }
+
+bool canChangeRsrConflictingSettings(const RsrState& state) {
+    if (state.enabled) return !*state.enabled;
+    if (state.discoveryResult == ADLX_NOT_SUPPORTED || state.supportResult == ADLX_NOT_SUPPORTED ||
+        state.supported == false) return true;
+    // Some Driver Only installations expose the interface but fail both RSR queries.
+    return state.discoveryResult == ADLX_OK && state.supportResult == ADLX_FAIL &&
+        state.enabledResult == ADLX_FAIL && !state.supported;
+}
 
 template<class T>
 IADLXInterfacePtr_T<T> query(IADLXInterface* source) {
@@ -155,6 +170,34 @@ void frameGenerationRatios(std::vector<Binding>& out, IADLX3DFidelityFXFrameGenU
     enumSetting(out, std::move(field), upgrade, &F::GetRatio, &F::SetRatio, supported);
 }
 
+void memoryTimings(std::vector<Binding>& out, IADLXManualVRAMTuning2Ptr memory) {
+    using V = IADLXManualVRAMTuning2;
+    Field field{L"memory-timing", L"VRAM timing", L"", Group::memory};
+    auto supported = read<V, adlx_bool>(memory, &V::IsSupportedMemoryTiming);
+    IADLXMemoryTimingDescriptionListPtr timings;
+    if (supported == true && ok(memory->GetSupportedMemoryTimingDescriptionList(&timings)) && timings &&
+        timings->Size() <= 64) {
+        constexpr std::pair<ADLX_MEMORYTIMING_DESCRIPTION, const wchar_t*> choices[]{
+            {MEMORYTIMING_DEFAULT, L"Default"}, {MEMORYTIMING_FAST_TIMING, L"Fast timing"},
+            {MEMORYTIMING_FAST_TIMING_LEVEL_2, L"Fast timing level 2"}, {MEMORYTIMING_AUTOMATIC, L"Automatic"},
+            {MEMORYTIMING_MEMORYTIMING_LEVEL_1, L"Timing level 1"}, {MEMORYTIMING_MEMORYTIMING_LEVEL_2, L"Timing level 2"}
+        };
+        for (adlx_uint i = timings->Begin(); i < timings->End(); ++i) {
+            IADLXMemoryTimingDescriptionPtr item;
+            if (!ok(timings->At(i, &item)) || !item) continue;
+            const auto code = read<IADLXMemoryTimingDescription, ADLX_MEMORYTIMING_DESCRIPTION>(
+                item, &IADLXMemoryTimingDescription::GetDescription);
+            if (!code) continue;
+            const auto choice = std::ranges::find_if(choices, [&](const auto& entry) { return entry.first == *code; });
+            if (choice == std::end(choices) || std::ranges::find(field.optionValues, *code) != field.optionValues.end()) continue;
+            field.optionValues.push_back(*code);
+            field.options.emplace_back(choice->second);
+        }
+    }
+    if (supported == true && field.options.empty()) supported.reset();
+    enumSetting(out, std::move(field), memory, &V::GetMemoryTimingDescription, &V::SetMemoryTimingDescription, supported);
+}
+
 void displayColorDepth(std::vector<Binding>& out, IADLXDisplayColorDepthPtr depth, Display* selected) {
     using D = IADLXDisplayColorDepth;
     Field field{L"color-depth", L"Output color depth", L"bpc", Group::display, {6, 16, 2}};
@@ -252,7 +295,27 @@ std::optional<CustomResolution> customResolution(int width, int height, int refr
                             {0, hTotal, vTotal, width, height, 48, 3, 32, vSync, 0, 1}};
 }
 
-std::optional<bool> windowsDisplaysSdr() {
+AdapterLuid adapterLuid(LUID luid) { return {luid.LowPart, luid.HighPart}; }
+
+DisplayColorMode windowsColorMode(const DISPLAYCONFIG_PATH_TARGET_INFO& target) {
+    using Mode = DisplayColorMode;
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color{};
+    color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, sizeof(color), target.adapterId, target.id};
+    if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS) {
+        switch (color.activeColorMode) {
+        case DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR: return color.advancedColorActive ? Mode::advancedColor : Mode::sdr;
+        case DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG: return Mode::wideColor;
+        case DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR: return Mode::hdr;
+        default: return Mode::unknown;
+        }
+    }
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy{};
+    legacy.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(legacy), target.adapterId, target.id};
+    if (DisplayConfigGetDeviceInfo(&legacy.header) != ERROR_SUCCESS) return Mode::unknown;
+    return legacy.advancedColorEnabled ? Mode::advancedColor : Mode::sdr;
+}
+
+std::vector<WindowsColorTarget> windowsColorTargets() {
     UINT32 pathCount{}, modeCount{};
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
@@ -265,25 +328,53 @@ std::optional<bool> windowsDisplaysSdr() {
         modes.resize(modeCount);
         result = QueryDisplayConfig(flags, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
     }
-    if (result != ERROR_SUCCESS || !pathCount || pathCount > paths.size()) return {};
+    if (result != ERROR_SUCCESS || !pathCount || pathCount > paths.size() || modeCount > modes.size()) return {};
+    paths.resize(pathCount);
 
-    bool unknown = false;
-    for (UINT32 i = 0; i < pathCount; ++i) {
-        const auto& target = paths[i].targetInfo;
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color2{};
-        color2.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, sizeof(color2), target.adapterId, target.id};
-        std::optional<bool> sdr;
-        if (DisplayConfigGetDeviceInfo(&color2.header) == ERROR_SUCCESS) {
-            sdr = color2.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR && !color2.advancedColorActive;
-        } else {
-            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
-            color.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color), target.adapterId, target.id};
-            if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS) sdr = !color.advancedColorEnabled;
+    std::vector<WindowsColorTarget> targets;
+    for (const auto& path : paths) {
+        const auto& source = path.sourceInfo;
+        const auto& target = path.targetInfo;
+        WindowsColorTarget info;
+        info.adapter = adapterLuid(target.adapterId);
+        info.id = target.id;
+        info.independent = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 && target.targetAvailable &&
+            std::ranges::count_if(paths, [&](const auto& other) {
+                return (other.sourceInfo.id == source.id && adapterLuid(other.sourceInfo.adapterId) == adapterLuid(source.adapterId)) ||
+                       (other.targetInfo.id == target.id && adapterLuid(other.targetInfo.adapterId) == info.adapter);
+            }) == 1;
+        if (source.modeInfoIdx < modeCount) {
+            const auto& mode = modes[source.modeInfoIdx];
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && mode.id == source.id &&
+                adapterLuid(mode.adapterId) == adapterLuid(source.adapterId)) {
+                const auto& desktop = mode.sourceMode;
+                info.desktop = DesktopRegion{desktop.position.x, desktop.position.y, desktop.width, desktop.height};
+            }
         }
-        if (sdr == false) return false;
-        if (!sdr) unknown = true;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(name), target.adapterId, target.id};
+        if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS) {
+            info.devicePath = name.monitorDevicePath;
+            if (name.flags.edidIdsValid) info.model = MonitorModel{name.edidManufactureId, name.edidProductCodeId};
+        }
+        info.mode = windowsColorMode(target);
+        targets.push_back(std::move(info));
     }
-    return unknown ? std::nullopt : std::optional<bool>(true);
+    return targets;
+}
+
+std::wstring colorTargetKey(const WindowsColorTarget& target) {
+    return std::to_wstring(target.adapter.low) + L":" + std::to_wstring(target.adapter.high) +
+        L":" + std::to_wstring(target.id) + L":" + target.devicePath;
+}
+
+bool stillWindowsSdr(std::wstring_view key) {
+    const auto targets = windowsColorTargets();
+    const auto target = std::ranges::find_if(targets, [&](const WindowsColorTarget& row) {
+        return row.independent && row.desktop && !row.devicePath.empty() && colorTargetKey(row) == key;
+    });
+    return target != targets.end() && target->mode == DisplayColorMode::sdr &&
+        findDisplayColorTarget(targets, *target->desktop, target->adapter, target->model) == &*target;
 }
 
 std::optional<DisplayGamma> readDisplayGamma(const IADLXDisplayGammaPtr& gamma) {
@@ -400,19 +491,70 @@ ADLX_RESULT prepareCurve(IADLXManualFanTuning* fan, const std::vector<FanPoint>&
 struct Live {
     Snapshot snapshot;
     std::vector<Binding> fields;
-    std::optional<bool> enhancedSyncSupported, rsrSupported, integerScalingSupported;
+    std::optional<bool> enhancedSyncSupported, integerScalingSupported;
     IADLXGPUPresetTuningPtr preset;
+    IADLXGPUAutoTuningPtr autoTuning;
     IADLXManualFanTuningPtr fan;
     IADLXGPUPtr gpu;
     IADLXDisplayCustomResolutionPtr customResolution;
     IADLXDisplayGammaPtr gamma;
+    IADLXDisplayPixelFormatPtr pixelFormat;
+    IADLX3DResetShaderCachePtr shaderCache;
 };
 
-std::wstring keyFor(IADLXGPU* gpu) {
-    if (!gpu) return {};
-    const auto id = read<IADLXGPU, adlx_int>(gpu, &IADLXGPU::UniqueId);
-    const auto pnp = stringFrom(gpu, &IADLXGPU::PNPString);
-    return id ? pnp + L"#" + std::to_wstring(*id) : L"";
+struct GpuIdentity {
+    std::wstring pnp, legacyKey, key;
+};
+
+GpuIdentity gpuIdentity(const IADLXGPUPtr& gpu, const IADLXGPU2Ptr& gpu2) {
+    GpuIdentity identity;
+    identity.pnp = stringFrom(gpu.GetPtr(), &IADLXGPU::PNPString);
+    if (const auto id = read<IADLXGPU, adlx_int>(gpu, &IADLXGPU::UniqueId))
+        identity.legacyKey = identity.pnp + L"#" + std::to_wstring(*id);
+    identity.key = identity.legacyKey;
+    if (const auto luid = read<IADLXGPU2, ADLX_LUID>(gpu2, &IADLXGPU2::LUID); luid && (luid->lowPart || luid->highPart)) {
+        identity.key += L"@" + std::to_wstring(luid->highPart) + L":" + std::to_wstring(luid->lowPart);
+    }
+    return identity;
+}
+
+void identifyWindowsGpu(Device& device, std::wstring pnp) {
+    if (gpuModel(pnp) == pnp || pnp.size() >= MAX_DEVICE_ID_LEN) return;
+    DEVINST node{};
+    if (CM_Locate_DevNodeW(&node, pnp.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return;
+    wchar_t instance[MAX_DEVICE_ID_LEN]{};
+    if (CM_Get_Device_IDW(node, instance, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) device.instance = instance;
+
+    wchar_t location[MAX_PATH]{};
+    ULONG type{}, bytes = sizeof(location);
+    if (CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_LOCATION_INFORMATION, &type, location, &bytes, 0) == CR_SUCCESS &&
+        type == REG_SZ && bytes >= sizeof(wchar_t) && bytes <= sizeof(location) && location[bytes / sizeof(wchar_t) - 1] == L'\0')
+        device.location = location;
+}
+
+std::vector<std::pair<GpuIdentity, IADLXGPUPtr>> enumerateGpus(IADLXSystem* system, bool& complete) {
+    std::vector<std::pair<GpuIdentity, IADLXGPUPtr>> adapters;
+    IADLXGPUListPtr list;
+    complete = ok(system->GetGPUs(&list)) && list;
+    if (!complete) return adapters;
+    for (adlx_uint i = list->Begin(); i < list->End(); ++i) {
+        IADLXGPUPtr gpu;
+        if (!ok(list->At(i, &gpu)) || !gpu) {
+            complete = false;
+            continue;
+        }
+        auto identity = gpuIdentity(gpu, query<IADLXGPU2>(gpu));
+        if (identity.key.empty()) complete = false;
+        else adapters.emplace_back(std::move(identity), std::move(gpu));
+    }
+    std::map<std::wstring, unsigned> counts;
+    for (const auto& [identity, gpu] : adapters) ++counts[identity.key];
+    if (std::erase_if(adapters, [&](const auto& entry) { return counts.at(entry.first.key) != 1; })) complete = false;
+    std::ranges::sort(adapters, [](const auto& left, const auto& right) {
+        return std::tie(left.first.pnp, left.first.legacyKey, left.first.key) <
+            std::tie(right.first.pnp, right.first.legacyKey, right.first.key);
+    });
+    return adapters;
 }
 
 std::wstring displayIdentity(IADLXDisplay* display, const std::wstring& name, const std::wstring& gpu) {
@@ -422,6 +564,31 @@ std::wstring displayIdentity(IADLXDisplay* display, const std::wstring& name, co
     const auto edid = stringFrom(display, &IADLXDisplay::EDID);
     if (!maker || !port || (edid.empty() && name.empty())) return {};
     return gpu + L"|" + name + L"|" + std::to_wstring(*maker) + L"|" + std::to_wstring(*port) + L"|" + edid;
+}
+
+std::optional<MonitorModel> displayModel(std::wstring_view edid) {
+    constexpr std::wstring_view header = L"00FFFFFFFFFFFF00";
+    if (edid.size() < 256 || !std::equal(header.begin(), header.end(), edid.begin(), [](wchar_t lhs, wchar_t rhs) {
+            return lhs == rhs || (lhs == L'F' && rhs == L'f');
+        })) return {};
+    const auto nibble = [](wchar_t c) {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        return -1;
+    };
+    std::array<unsigned, 128> bytes{};
+    unsigned sum{};
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const int hi = nibble(edid[i * 2]), lo = nibble(edid[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return {};
+        bytes[i] = static_cast<unsigned>(hi * 16 + lo);
+        sum += bytes[i];
+    }
+    if (sum % 256 != 0) return {};
+    // DisplayConfig returns both identifiers in the byte order of the EDID buffer on Windows.
+    return MonitorModel{static_cast<std::uint16_t>(bytes[8] | (bytes[9] << 8)),
+                        static_cast<std::uint16_t>(bytes[10] | (bytes[11] << 8))};
 }
 
 const wchar_t* connectorName(ADLX_DISPLAY_CONNECTOR_TYPE type) {
@@ -456,7 +623,8 @@ bool sameDisplayTarget(const Snapshot& baseline, const Snapshot& current) {
     const auto* expected = selectedDisplay(baseline);
     const auto* found = selectedDisplay(current);
     return expected && found && expected->canConfigure() && found->canConfigure() &&
-        expected->key == found->key && expected->identity == found->identity && baseline.gpu == current.gpu;
+        expected->key == found->key && expected->gpu == found->gpu &&
+        expected->identity == found->identity && baseline.gpu == current.gpu;
 }
 
 bool sameActiveSignal(const Snapshot& baseline, const Snapshot& current) {
@@ -465,6 +633,14 @@ bool sameActiveSignal(const Snapshot& baseline, const Snapshot& current) {
     const auto& found = *selectedDisplay(current);
     return sameDisplayOutput(expected, found) && expected.bitsPerChannel == found.bitsPerChannel &&
         (!baseline.currentResolution || baseline.currentResolution == current.currentResolution);
+}
+
+bool sameGammaSignal(const Snapshot& baseline, const Snapshot& current) {
+    if (!sameActiveSignal(baseline, current)) return false;
+    const auto& expected = *selectedDisplay(baseline);
+    const auto& found = *selectedDisplay(current);
+    return expected.colorMode == DisplayColorMode::sdr && found.colorMode == DisplayColorMode::sdr &&
+        !expected.colorTarget.empty() && expected.colorTarget == found.colorTarget;
 }
 
 ADLX_RESULT createResolution(const IADLXDisplayCustomResolutionPtr& custom, const CustomResolution& mode) {
@@ -493,18 +669,59 @@ fs::path savePendingRecovery(const fs::path& target, const Profile& profile) {
     return writeProfile(pending, profile) ? pending : fs::path{};
 }
 
+class SettingsListener final : public IADLX3DSettingsChangedListener, public IADLXGPUTuningChangedListener {
+public:
+    explicit SettingsListener(std::function<void()> notify) : notify_(std::move(notify)) {}
+
+    void disconnect() {
+        std::scoped_lock lock(mutex_);
+        notify_ = {};
+    }
+
+    adlx_bool ADLX_STD_CALL On3DSettingsChanged(IADLX3DSettingsChangedEvent*) override { return changed(); }
+    adlx_bool ADLX_STD_CALL OnGPUTuningChanged(IADLXGPUTuningChangedEvent*) override { return changed(); }
+
+private:
+    adlx_bool changed() {
+        std::scoped_lock lock(mutex_);
+        if (notify_) notify_();
+        return true;
+    }
+
+    std::mutex mutex_;
+    std::function<void()> notify_;
+};
+
+class AutoTuningListener final : public IADLXGPUAutoTuningCompleteListener {
+public:
+    AutoTuningCompletion completion;
+
+    adlx_bool ADLX_STD_CALL OnGPUAutoTuningComplete(IADLXGPUAutoTuningCompleteEvent* event) override {
+        if (event) completion.record({event->IsUndervoltGPUCompleted(), event->IsOverclockGPUCompleted(),
+                                      event->IsOverclockVRAMCompleted()});
+        return true;
+    }
+};
+
 } // namespace
 
 class Driver::Impl {
 public:
-    Impl(bool disabled, fs::path data) : disabled_(disabled), data_(std::move(data)) {}
+    Impl(bool disabled, fs::path data, std::function<void()> settingsChanged)
+        : disabled_(disabled), data_(std::move(data)), settingsChanged_(std::move(settingsChanged)) {}
     ~Impl() { close(); }
-    Live inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect = false);
+    Live inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect = false,
+                 const std::wstring& preferredInstance = {});
+    void setTelemetryTracking(bool enabled);
     Metrics sample(const std::wstring& gpu);
     Operation apply(const Edits& edits);
+    Operation resetShaderCache(const std::wstring& gpu, const std::wstring& display);
     Operation setPreset(const Snapshot& expected, int preset);
+    Operation startAutoTuning(const Snapshot& expected, AutoTuningMode mode);
+    Operation restoreAutoTuning(const Snapshot& expected, const Snapshot& factory);
     Operation changeCustomResolution(const Snapshot& expected, const CustomResolution& mode, bool add);
     Operation changeDisplayGamma(const Snapshot& expected, const DisplayGamma& desired);
+    Operation previewPixelFormat(const Snapshot& expected, int format, const std::function<bool()>& confirm);
 
 private:
     void open();
@@ -512,13 +729,30 @@ private:
     void inspectTuning(Live& live);
     void inspectGraphics(Live& live);
     void inspectDisplays(Live& live, const std::wstring& key);
-    bool disabled_{}, tried_{}, retry_{};
+    void reconcileAutoTuning(Snapshot& snapshot);
+    bool disabled_{}, tried_{}, retry_{}, trackTelemetry_{}, trackingTelemetry_{};
     fs::path data_;
     HMODULE library_{};
     IADLXSystem* system_{};
     ADLXTerminate_Fn terminate_{};
     IADLXGPUTuningServicesPtr tuning_;
+    // ADLX does not expose a way to detach an Auto Tuning completion listener.
+    std::vector<std::unique_ptr<AutoTuningListener>> autoListeners_;
+    struct AutoTuningRun {
+        Snapshot baseline;
+        size_t index{};
+        AutoTuningListener* listener{};
+        fs::path pending, recovery;
+        bool accepted{};
+    };
+    std::optional<AutoTuningRun> autoRun_;
+    struct AutoTuningRestore { Snapshot factory, completed; };
+    std::map<std::wstring, AutoTuningRestore> autoFactoryBaselines_;
     IADLX3DSettingsServicesPtr graphics_;
+    std::function<void()> settingsChanged_;
+    std::unique_ptr<SettingsListener> settingsListener_;
+    IADLX3DSettingsChangedHandlingPtr graphicsEvents_;
+    IADLXGPUTuningChangedHandlingPtr tuningEvents_;
     IADLXDisplayServicesPtr displays_;
     IADLXDesktopServicesPtr desktops_;
     IADLXPerformanceMonitoringServicesPtr perf_;
@@ -565,30 +799,63 @@ void Driver::Impl::open() {
     system_->GetDisplaysServices(&displays_);
     system_->GetDesktopsServices(&desktops_);
     system_->GetPerformanceMonitoringServices(&perf_);
+    if (settingsChanged_) {
+        settingsListener_ = std::make_unique<SettingsListener>(settingsChanged_);
+        if (!graphics_ || !ok(graphics_->Get3DSettingsChangedHandling(&graphicsEvents_)) || !graphicsEvents_ ||
+            graphicsEvents_->Add3DSettingsEventListener(settingsListener_.get()) != ADLX_OK) graphicsEvents_.Release();
+        if (!tuning_ || !ok(tuning_->GetGPUTuningChangedHandling(&tuningEvents_)) || !tuningEvents_ ||
+            tuningEvents_->AddGPUTuningEventListener(settingsListener_.get()) != ADLX_OK) tuningEvents_.Release();
+    }
+    if (trackTelemetry_) setTelemetryTracking(true);
+}
+
+void Driver::Impl::setTelemetryTracking(bool enabled) {
+    trackTelemetry_ = enabled;
+    if (!perf_ || enabled == trackingTelemetry_) return;
+    const auto result = enabled ? perf_->StartPerformanceMetricsTracking() : perf_->StopPerformanceMetricsTracking();
+    if (result == ADLX_OK) trackingTelemetry_ = enabled;
 }
 
 void Driver::Impl::close() {
+    if (settingsListener_) settingsListener_->disconnect();
+    const bool graphicsDetached = !graphicsEvents_ || graphicsEvents_->Remove3DSettingsEventListener(settingsListener_.get()) == ADLX_OK;
+    const bool tuningDetached = !tuningEvents_ || tuningEvents_->RemoveGPUTuningEventListener(settingsListener_.get()) == ADLX_OK;
+    graphicsEvents_.Release();
+    tuningEvents_.Release();
     metricSupport_.Release();
     metricGpu_.Release();
     metricKey_.clear();
     sampleFailures_ = 0;
+    if (trackingTelemetry_ && perf_) perf_->StopPerformanceMetricsTracking();
+    trackingTelemetry_ = false;
     perf_.Release();
     displays_.Release();
     desktops_.Release();
     graphics_.Release();
     tuning_.Release();
-    if (system_ && terminate_) terminate_();
+    const auto terminated = system_ && terminate_ ? terminate_() : ADLX_OK;
     system_ = nullptr;
     terminate_ = nullptr;
-    if (library_) FreeLibrary(library_);
+    if ((!graphicsDetached || !tuningDetached || !autoListeners_.empty()) &&
+        terminated != ADLX_OK && terminated != ADLX_ORPHAN_OBJECTS) {
+        // The driver may still call this listener. Keep it inert and retain the runtime until process exit.
+        settingsListener_.release();
+        for (auto& listener : autoListeners_) listener.release();
+        settingsChanged_ = {};
+    } else if (library_) FreeLibrary(library_);
+    settingsListener_.reset();
+    autoListeners_.clear();
+    autoRun_.reset();
+    autoFactoryBaselines_.clear();
     library_ = nullptr;
     tried_ = retry_ = false;
     version_.clear();
     error_.clear();
 }
 
-Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect) {
-    if (reconnect && (!system_ || retry_ || !perf_ || !displays_ || !desktops_ || !tuning_ || !graphics_)) close();
+Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect,
+                           const std::wstring& preferredInstance) {
+    if (reconnect && !autoRun_ && (!system_ || retry_ || !perf_ || !displays_ || !desktops_ || !tuning_ || !graphics_)) close();
     if (reconnect) {
         metricSupport_.Release();
         metricGpu_.Release();
@@ -603,43 +870,51 @@ Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displ
         snapshot.status = error_;
         return live;
     }
-    IADLXGPUListPtr list;
-    if (ok(system_->GetGPUs(&list)) && list) {
-        for (adlx_uint i = list->Begin(); i < list->End(); ++i) {
-            IADLXGPUPtr device;
-            if (!ok(list->At(i, &device)) || !device) continue;
-            Device info;
-            info.key = keyFor(device);
-            if (info.key.empty() || std::ranges::any_of(snapshot.devices, [&](const Device& d) { return d.key == info.key; }))
-                continue;
-            info.name = stringFrom(device.GetPtr(), &IADLXGPU::Name);
-            const auto pnp = stringFrom(device.GetPtr(), &IADLXGPU::PNPString);
-            info.modelKey = gpuModel(pnp);
-            info.memoryType = stringFrom(device.GetPtr(), &IADLXGPU::VRAMType);
-            info.memoryMb = read<IADLXGPU, adlx_uint>(device, &IADLXGPU::TotalVRAM).value_or(0);
-            auto gpu2 = query<IADLXGPU2>(device);
-            if (gpu2) {
-                info.driver = stringFrom(gpu2.GetPtr(), &IADLXGPU2::AMDWindowsDriverVersion);
-                info.software = stringFrom(gpu2.GetPtr(), &IADLXGPU2::AMDSoftwareVersion);
-            }
-            if (!live.gpu || info.key == gpuKey) {
-                live.gpu = device;
-                snapshot.gpu = info.key;
-            }
-            snapshot.devices.push_back(std::move(info));
+    bool complete{};
+    auto adapters = enumerateGpus(system_, complete);
+    for (auto& [identity, device] : adapters) {
+        Device info;
+        info.key = identity.key;
+        info.modelKey = gpuModel(identity.pnp);
+        info.name = stringFrom(device.GetPtr(), &IADLXGPU::Name);
+        info.memoryType = stringFrom(device.GetPtr(), &IADLXGPU::VRAMType);
+        info.memoryMb = read<IADLXGPU, adlx_uint>(device, &IADLXGPU::TotalVRAM).value_or(0);
+        if (const auto type = read<IADLXGPU, ADLX_GPU_TYPE>(device, &IADLXGPU::Type)) {
+            if (*type == GPUTYPE_INTEGRATED) info.kind = GpuKind::integrated;
+            if (*type == GPUTYPE_DISCRETE) info.kind = GpuKind::discrete;
         }
-    } else {
-        retry_ = true;
+        info.external = read<IADLXGPU, adlx_bool>(device, &IADLXGPU::IsExternal).value_or(false);
+        if (auto gpu2 = query<IADLXGPU2>(device); gpu2) {
+            info.driver = stringFrom(gpu2.GetPtr(), &IADLXGPU2::AMDWindowsDriverVersion);
+            info.software = stringFrom(gpu2.GetPtr(), &IADLXGPU2::AMDSoftwareVersion);
+        }
+        identifyWindowsGpu(info, identity.pnp);
+        snapshot.devices.push_back(std::move(info));
     }
+    if (complete) for (size_t i = 0; i < adapters.size(); ++i) {
+        auto& device = snapshot.devices[i];
+        const auto& legacy = adapters[i].first.legacyKey;
+        if (!legacy.empty() && std::ranges::count_if(adapters, [&](const auto& entry) { return entry.first.legacyKey == legacy; }) == 1)
+            device.legacyRecoveryKey = legacy;
+        if (!device.instance.empty() && std::ranges::count(snapshot.devices, device.instance, &Device::instance) == 1)
+            device.recoveryKey = L"instance:" + device.instance;
+        else device.recoveryKey = device.legacyRecoveryKey;
+    }
+    if (const auto selected = selectGpu(snapshot.devices, gpuKey, preferredInstance, complete)) {
+        live.gpu = adapters[*selected].second;
+        snapshot.gpu = snapshot.devices[*selected].key;
+    }
+    if (!complete && adapters.empty()) retry_ = true;
     snapshot.systemRamMb = read<IADLXSystem, adlx_uint>(system_, &IADLXSystem::TotalSystemRAM);
     inspectDisplays(live, displayKey);
     if (live.gpu) {
         inspectGraphics(live);
         inspectTuning(live);
         snapshot.status = L"AMD driver connected";
-    } else {
-        snapshot.status = L"No compatible AMD GPU detected.";
-    }
+    } else if (!gpuKey.empty() || !preferredInstance.empty()) snapshot.status = L"Selected GPU unavailable. Choose an available GPU.";
+    else if (!snapshot.devices.empty()) snapshot.status = L"Select the GPU you want RedOverDrive to control.";
+    else if (!complete) snapshot.status = L"AMD GPU identities could not be verified.";
+    else snapshot.status = L"No compatible AMD GPU detected.";
     struct DependencyEntry {
         std::wstring_view key;
         const wchar_t* parent;
@@ -670,6 +945,7 @@ Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displ
         }
         snapshot.fields.push_back(binding.field);
     }
+    reconcileAutoTuning(snapshot);
     return live;
 }
 
@@ -694,13 +970,20 @@ void Driver::Impl::inspectGraphics(Live& live) {
     ADLX_RESULT antiLagResult = ADLX_FAIL, chillResult = ADLX_FAIL, boostResult = ADLX_FAIL;
     ADLX_RESULT afmfResult = ADLX_NOT_SUPPORTED, fsrResult = ADLX_NOT_SUPPORTED, fsrFrameGenResult = ADLX_NOT_SUPPORTED;
     if (graphics_) {
+        auto& state = live.snapshot.shaderCache;
+        state.discoveryResult = graphics_->GetResetShaderCache(gpu, &live.shaderCache);
+        if (state.discoveryResult == ADLX_OK && live.shaderCache) {
+            adlx_bool supported{};
+            state.supportResult = live.shaderCache->IsSupported(&supported);
+            if (state.supportResult == ADLX_OK) state.supported = supported;
+        }
         antiLagResult = graphics_->GetAntiLag(gpu, &antiLag);
         chillResult = graphics_->GetChill(gpu, &chill);
         boostResult = graphics_->GetBoost(gpu, &boost);
         graphics_->GetEnhancedSync(gpu, &sync);
         graphics_->GetImageSharpening(gpu, &sharpening);
         graphics_->GetFrameRateTargetControl(gpu, &frameLimit);
-        if (graphics_->GetRadeonSuperResolution(&rsr) == ADLX_NOT_SUPPORTED) live.rsrSupported = false;
+        live.snapshot.rsr.discoveryResult = graphics_->GetRadeonSuperResolution(&rsr);
         graphics_->GetWaitForVerticalRefresh(gpu, &vsync);
         graphics_->GetAntiAliasing(gpu, &antiAliasing);
         graphics_->GetMorphologicalAntiAliasing(gpu, &morphological);
@@ -755,11 +1038,25 @@ void Driver::Impl::inspectGraphics(Live& live) {
     if (!live.fields.back().field.value) frameLimit.Release();
     scalar(live.fields, {L"frame-limit-fps", L"Target frame rate", L"FPS", Group::graphics},
         frameLimit, &F::GetFPSRange, &F::GetFPS, &F::SetFPS);
-    toggle(live.fields, L"rsr", L"Radeon Super Resolution (system-wide)", Group::graphics, rsr);
-    if (rsr) live.rsrSupported = read<IADLX3DRadeonSuperResolution, adlx_bool>(rsr, &IADLX3DRadeonSuperResolution::IsSupported);
-    // RSR can change other GPUs' graphics settings and displays' Integer Scaling.
-    live.fields.back().field.readOnly = true;
-    live.fields.back().set = {};
+    auto& rsrState = live.snapshot.rsr;
+    Field rsrField{L"rsr", L"Radeon Super Resolution (system-wide)", L"", Group::graphics, {0, 1, 1}, {}, true, true};
+    rsrField.systemWide = true;
+    if (rsr && rsrState.discoveryResult && ok(static_cast<ADLX_RESULT>(*rsrState.discoveryResult))) {
+        adlx_bool supported{}, enabled{};
+        const auto supportResult = rsr->IsSupported(&supported);
+        const auto enabledResult = rsr->IsEnabled(&enabled);
+        rsrState.supportResult = supportResult;
+        rsrState.enabledResult = enabledResult;
+        if (ok(supportResult)) rsrState.supported = supported;
+        if (ok(enabledResult)) {
+            rsrState.enabled = enabled;
+            if (enabled || rsrState.supported != false) rsrField.value = enabled ? 1 : 0;
+        }
+    }
+    live.fields.push_back({std::move(rsrField), [rsr]() -> std::optional<int> {
+        const auto enabled = read<IADLX3DRadeonSuperResolution, adlx_bool>(rsr, &IADLX3DRadeonSuperResolution::IsEnabled);
+        return enabled ? std::optional<int>(*enabled ? 1 : 0) : std::nullopt;
+    }, {}, rsrState.supported});
     using AA = IADLX3DAntiAliasing;
     graphicsChoice(live.fields, L"aa-mode", L"Anti-aliasing mode", antiAliasing, &AA::GetMode, &AA::SetMode,
         {L"Use application settings", L"Enhance application settings", L"Override application settings"});
@@ -816,6 +1113,7 @@ void Driver::Impl::inspectGraphics(Live& live) {
 void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
     IADLXDisplayListPtr list;
     std::vector<IADLXDisplayPtr> handles;
+    std::set<std::wstring> ambiguousDisplays;
     auto& snapshot = live.snapshot;
     snapshot.customResolutionUnavailable = L"Select an active, identified AMD display.";
     snapshot.displayGammaUnavailable = snapshot.customResolutionUnavailable;
@@ -827,7 +1125,10 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
             if (!id) continue;
             Display info;
             info.key = std::to_wstring(*id);
-            if (std::ranges::any_of(snapshot.displays, [&](const Display& d) { return d.key == info.key; })) continue;
+            if (std::ranges::find(snapshot.displays, info.key, &Display::key) != snapshot.displays.end()) {
+                ambiguousDisplays.insert(info.key);
+                continue;
+            }
             info.name = stringFrom(display.GetPtr(), &IADLXDisplay::Name);
             if (const auto port = read<IADLXDisplay, ADLX_DISPLAY_CONNECTOR_TYPE>(display, &IADLXDisplay::ConnectorType))
                 info.connector = connectorName(*port);
@@ -835,13 +1136,17 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
             info.refresh = read<IADLXDisplay, adlx_double>(display, &IADLXDisplay::RefreshRate).value_or(0);
             if (!std::isfinite(info.refresh) || info.refresh < 0) info.refresh = 0;
             IADLXGPUPtr owner;
-            if (ok(display->GetGPU(&owner)) && owner) info.gpu = keyFor(owner);
-            info.identity = displayIdentity(display, info.name, info.gpu);
+            if (ok(display->GetGPU(&owner)) && owner) {
+                const auto ownerId = gpuIdentity(owner, query<IADLXGPU2>(owner));
+                info.gpu = ownerId.key;
+                info.identity = displayIdentity(display, info.name, ownerId.legacyKey.empty() ? ownerId.key : ownerId.legacyKey);
+            }
             if (info.name.empty()) info.name = L"Display " + std::to_wstring(i + 1);
             snapshot.displays.push_back(std::move(info));
             handles.push_back(display);
         }
     }
+    std::vector<std::optional<DesktopRegion>> regions(snapshot.displays.size());
     IADLXDesktopListPtr desktopList;
     if (desktops_ && ok(desktops_->GetDesktops(&desktopList)) && desktopList) {
         bool complete = true;
@@ -856,6 +1161,8 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
             int width{}, height{};
             if (!ok(desktop->Size(&width, &height))) width = height = 0;
             const auto rotation = read<IADLXDesktop, ADLX_ORIENTATION>(desktop, &IADLXDesktop::Orientation);
+            const auto position = read<IADLXDesktop, ADLX_Point>(desktop, &IADLXDesktop::TopLeft);
+            const auto displayCount = read<IADLXDesktop, adlx_uint>(desktop, &IADLXDesktop::GetNumberOfDisplays);
             for (adlx_uint j = attached->Begin(); j < attached->End(); ++j) {
                 IADLXDisplayPtr monitor;
                 if (!ok(attached->At(j, &monitor)) || !monitor) { complete = false; continue; }
@@ -865,17 +1172,47 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
                 const auto match = std::ranges::find(snapshot.displays, keyForMonitor, &Display::key);
                 if (match == snapshot.displays.end()) continue;
                 match->desktopAttached = true;
-                if (!found.insert(keyForMonitor).second) continue;
+                if (!found.insert(keyForMonitor).second) {
+                    ambiguousDisplays.insert(keyForMonitor);
+                    continue;
+                }
                 match->desktopWidth = width;
                 match->desktopHeight = height;
                 if (rotation == ORIENTATION_LANDSCAPE) match->orientation = L"Landscape";
                 else if (rotation == ORIENTATION_PORTRAIT) match->orientation = L"Portrait";
                 else if (rotation == ORIENTATION_LANDSCAPE_FLIPPED) match->orientation = L"Landscape (flipped)";
                 else if (rotation == ORIENTATION_PORTRAIT_FLIPPED) match->orientation = L"Portrait (flipped)";
+                // Some runtimes label each extended desktop as duplicate. Windows checks for shared sources below.
+                if (displayCount == 1 && attached->Size() == 1 && position && width > 0 && height > 0)
+                    regions[static_cast<size_t>(match - snapshot.displays.begin())] = DesktopRegion{
+                        position->x, position->y, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
             }
         }
         if (complete) for (auto& monitor : snapshot.displays)
             if (!monitor.desktopAttached) monitor.desktopAttached = false;
+    }
+    // Display settings require an unambiguous association between the ID and the target.
+    for (auto& monitor : snapshot.displays)
+        if (ambiguousDisplays.contains(monitor.key)) monitor.identity.clear();
+    if (std::ranges::any_of(regions, [](const auto& region) { return region.has_value(); })) {
+        const auto targets = windowsColorTargets();
+        for (size_t i = 0; i < regions.size(); ++i) {
+            auto& info = snapshot.displays[i];
+            if (!info.canConfigure() || !regions[i] || std::ranges::count(regions, regions[i]) != 1) continue;
+            const auto& display = handles[i];
+            IADLXGPUPtr owner;
+            std::optional<AdapterLuid> adapter;
+            if (ok(display->GetGPU(&owner)) && owner) {
+                const auto gpu = query<IADLXGPU2>(owner);
+                if (const auto luid = read<IADLXGPU2, ADLX_LUID>(gpu, &IADLXGPU2::LUID);
+                    luid && (luid->lowPart || luid->highPart)) adapter = AdapterLuid{luid->lowPart, luid->highPart};
+            }
+            const auto model = displayModel(stringFrom(display.GetPtr(), &IADLXDisplay::EDID));
+            if (const auto* target = findDisplayColorTarget(targets, *regions[i], adapter, model)) {
+                info.colorMode = target->mode;
+                info.colorTarget = colorTargetKey(*target);
+            }
+        }
     }
     auto selected = std::ranges::find(snapshot.displays, key, &Display::key);
     if (selected == snapshot.displays.end())
@@ -891,6 +1228,7 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
     IADLXDisplayCustomColorPtr color;
     IADLXDisplayDynamicRefreshRateControlPtr dynamicRefresh;
     IADLXDisplayFreeSyncColorAccuracyPtr freesyncColor;
+    ADLX_RESULT dynamicRefreshResult = ADLX_NOT_SUPPORTED, freesyncColorResult = ADLX_NOT_SUPPORTED;
     IADLXDisplayColorDepthPtr depth;
     if (selected != snapshot.displays.end()) {
         snapshot.display = selected->key;
@@ -905,19 +1243,30 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
             read<IADLXDisplayIntegerScaling, adlx_bool>(integerScaling, &IADLXDisplayIntegerScaling::IsSupported);
         displays_->GetCustomColor(chosen, &color);
         if (auto v3 = query<IADLXDisplayServices3>(displays_); v3) {
-            v3->GetDynamicRefreshRateControl(chosen, &dynamicRefresh);
-            v3->GetFreeSyncColorAccuracy(chosen, &freesyncColor);
+            dynamicRefreshResult = v3->GetDynamicRefreshRateControl(chosen, &dynamicRefresh);
+            freesyncColorResult = v3->GetFreeSyncColorAccuracy(chosen, &freesyncColor);
         }
 
-        IADLXDisplayPixelFormatPtr format;
+        auto& format = live.pixelFormat;
         IADLXDisplayHDCPPtr hdcp;
         displays_->GetColorDepth(chosen, &depth);
         displays_->GetPixelFormat(chosen, &format);
+        selected->canChangePixelFormat = read<IADLXDisplayPixelFormat, adlx_bool>(format, &IADLXDisplayPixelFormat::IsSupported);
         displays_->GetHDCP(chosen, &hdcp);
+        constexpr const wchar_t* labels[]{L"RGB 4:4:4 Full", L"YCbCr 4:4:4", L"YCbCr 4:2:2", L"RGB 4:4:4 Limited", L"YCbCr 4:2:0"};
         if (const auto value = read<IADLXDisplayPixelFormat, ADLX_PIXEL_FORMAT>(format, &IADLXDisplayPixelFormat::GetValue);
             value && *value >= RGB_444_FULL && *value <= YCBCR_420) {
-            constexpr const wchar_t* labels[]{L"RGB 4:4:4 Full", L"YCbCr 4:4:4", L"YCbCr 4:2:2", L"RGB 4:4:4 Limited", L"YCbCr 4:2:0"};
+            selected->pixelFormatValue = static_cast<int>(*value);
             selected->pixelFormat = labels[*value - RGB_444_FULL];
+        }
+        if (selected->canChangePixelFormat == true) {
+            for (int id = RGB_444_FULL; id <= YCBCR_420; ++id) {
+                adlx_bool supported{};
+                if (ok(format->IsSupportedPixelFormat(static_cast<ADLX_PIXEL_FORMAT>(id), &supported)) && supported) {
+                    selected->supportedPixelFormats.emplace_back(labels[id - RGB_444_FULL]);
+                    selected->supportedPixelFormatValues.push_back(id);
+                }
+            }
         }
         selected->hdcp = read<IADLXDisplayHDCP, adlx_bool>(hdcp, &IADLXDisplayHDCP::IsEnabled);
         if (selected->canConfigure()) {
@@ -933,18 +1282,16 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
                     snapshot.customResolutionUnavailable.clear();
                 }
             }
-            snapshot.displayGammaUnavailable = L"The driver does not expose gamma for this display.";
-            if (ok(displays_->GetGamma(chosen, &live.gamma)) && live.gamma) {
-                const auto sdr = windowsDisplaysSdr();
-                if (sdr != true) {
-                    snapshot.displayGammaUnavailable = sdr == false ? L"Gamma adjustment requires all active displays to use SDR." :
-                        L"Windows could not confirm SDR for every active display.";
-                } else {
+            if (selected->colorMode == DisplayColorMode::sdr) {
+                snapshot.displayGammaUnavailable = L"The driver does not expose gamma for this display.";
+                if (ok(displays_->GetGamma(chosen, &live.gamma)) && live.gamma) {
                     snapshot.displayGammaUnavailable = L"The driver could not identify a restorable gamma state.";
                     snapshot.displayGamma = readDisplayGamma(live.gamma);
                     if (snapshot.displayGamma) snapshot.displayGammaUnavailable.clear();
                 }
-            }
+            } else if (selected->colorMode == DisplayColorMode::unknown) {
+                snapshot.displayGammaUnavailable = L"Windows could not confirm SDR for the selected display.";
+            } else snapshot.displayGammaUnavailable = L"Switch the selected display to SDR in Windows to adjust gamma.";
         }
     }
     toggle(live.fields, L"freesync", L"AMD FreeSync", Group::display, freeSync);
@@ -963,8 +1310,8 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
     }});
     toggle(live.fields, L"integer-scaling", L"Integer Scaling", Group::display, integerScaling);
     toggle(live.fields, L"vsr", L"Virtual Super Resolution", Group::display, vsr);
-    if (dynamicRefresh) toggle(live.fields, L"dynamic-refresh", L"Dynamic Refresh Rate Control", Group::display, dynamicRefresh);
-    if (freesyncColor) toggle(live.fields, L"freesync-color", L"FreeSync HDR color accuracy", Group::display, freesyncColor);
+    toggle(live.fields, L"dynamic-refresh", L"Dynamic Refresh Rate Control", Group::display, dynamicRefresh, dynamicRefreshResult);
+    toggle(live.fields, L"freesync-color", L"FreeSync HDR color accuracy", Group::display, freesyncColor, freesyncColorResult);
     displayColorDepth(live.fields, depth, selected == snapshot.displays.end() ? nullptr : &*selected);
     using C = IADLXDisplayCustomColor;
     const auto addColor = [&](Field field, auto support, auto range, auto readValue, auto writeValue) {
@@ -987,12 +1334,17 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
 void Driver::Impl::inspectTuning(Live& live) {
     auto& snapshot = live.snapshot;
     auto gpu = live.gpu.GetPtr();
-    auto get = [&](auto supports, auto getter) {
+    auto get = [&](auto supports, auto getter, std::optional<bool>* capability = nullptr) {
         IADLXInterfacePtr object;
         if (tuning_) {
             adlx_bool supported{};
-            if (ok(std::invoke(supports, tuning_.GetPtr(), gpu, &supported)) && supported)
-                std::invoke(getter, tuning_.GetPtr(), gpu, &object);
+            const auto result = std::invoke(supports, tuning_.GetPtr(), gpu, &supported);
+            if (capability) {
+                if (ok(result)) *capability = supported;
+                else if (result == ADLX_NOT_SUPPORTED) *capability = false;
+            }
+            if (ok(result) && supported && !ok(std::invoke(getter, tuning_.GetPtr(), gpu, &object)))
+                object.Release();
         }
         return object;
     };
@@ -1001,24 +1353,41 @@ void Driver::Impl::inspectTuning(Live& live) {
     auto vram = get(&T::IsSupportedManualVRAMTuning, &T::GetManualVRAMTuning);
     auto fan = get(&T::IsSupportedManualFanTuning, &T::GetManualFanTuning);
     auto power = get(&T::IsSupportedManualPowerTuning, &T::GetManualPowerTuning);
-    auto preset = get(&T::IsSupportedPresetTuning, &T::GetPresetTuning);
-    auto autoBase = get(&T::IsSupportedAutoTuning, &T::GetAutoTuning);
-    using A = IADLXGPUAutoTuning;
-    if (auto automatic = query<A>(autoBase); automatic) {
+    std::optional<bool> presetSupported, autoSupported;
+    auto preset = get(&T::IsSupportedPresetTuning, &T::GetPresetTuning, &presetSupported);
+    auto autoBase = get(&T::IsSupportedAutoTuning, &T::GetAutoTuning, &autoSupported);
+    if (autoSupported == false) {
         snapshot.automaticMode = 0;
+        snapshot.autoTuningSupport.fill(false);
+    }
+    snapshot.presetModeKnown = presetSupported == false;
+    using A = IADLXGPUAutoTuning;
+    live.autoTuning = query<A>(autoBase);
+    if (auto& automatic = live.autoTuning; automatic) {
+        snapshot.automaticMode = 0;
+        bool known = true;
         const std::array modes{
             std::pair{&A::IsSupportedUndervoltGPU, &A::IsCurrentUndervoltGPU},
             std::pair{&A::IsSupportedOverclockGPU, &A::IsCurrentOverclockGPU},
             std::pair{&A::IsSupportedOverclockVRAM, &A::IsCurrentOverclockVRAM}
         };
         for (size_t i = 0; i < modes.size(); ++i) {
-            const auto supported = read<A, adlx_bool>(automatic, modes[i].first);
-            if (!supported) { snapshot.automaticMode.reset(); break; }
-            if (!*supported) continue;
-            const auto active = read<A, adlx_bool>(automatic, modes[i].second);
-            if (!active) { snapshot.automaticMode.reset(); break; }
-            if (*active) snapshot.automaticMode = static_cast<int>(i + 1);
+            adlx_bool supported{}, active{};
+            const auto support = std::invoke(modes[i].first, automatic.GetPtr(), &supported);
+            if (support == ADLX_NOT_SUPPORTED) {
+                snapshot.autoTuningSupport[i] = false;
+                continue;
+            }
+            if (support != ADLX_OK) { known = false; continue; }
+            snapshot.autoTuningSupport[i] = supported;
+            if (!supported) continue;
+            if (std::invoke(modes[i].second, automatic.GetPtr(), &active) != ADLX_OK) { known = false; continue; }
+            if (active) {
+                if (snapshot.automaticMode != 0) known = false;
+                snapshot.automaticMode = static_cast<int>(i + 1);
+            }
         }
+        if (!known) snapshot.automaticMode.reset();
     }
     using G = IADLXManualGraphicsTuning2;
     using V = IADLXManualVRAMTuning2;
@@ -1036,6 +1405,7 @@ void Driver::Impl::inspectTuning(Live& live) {
            graphics, &G::GetGPUVoltageRange, &G::GetGPUVoltage, &G::SetGPUVoltage);
     scalar(live.fields, {L"memory-max", L"Maximum VRAM frequency", L"MHz", Group::memory},
            memory, &V::GetMaxVRAMFrequencyRange, &V::GetMaxVRAMFrequency, &V::SetMaxVRAMFrequency);
+    memoryTimings(live.fields, memory);
     scalar(live.fields, {L"power-limit", L"Power limit adjustment", L"%", Group::power},
            limits, &P::GetPowerLimitRange, &P::GetPowerLimit, &P::SetPowerLimit);
     if (live.fan) {
@@ -1056,6 +1426,7 @@ void Driver::Impl::inspectTuning(Live& live) {
             };
             auto& field = live.fields.back();
             field.field.value = getValue();
+            field.supported = true;
             field.get = getValue;
             field.set = [fanControl](int value) mutable { return fanControl->SetZeroRPMState(value != 0); };
         }
@@ -1069,16 +1440,28 @@ void Driver::Impl::inspectTuning(Live& live) {
     }
     if (tuning_)
         snapshot.factory = read<IADLXGPUTuningServices, adlx_bool>(tuning_, [&](auto* s, adlx_bool* v) { return s->IsAtFactory(gpu, v); });
+    const auto readable = [](const Binding& binding) { return tuning(binding.field.group) && binding.field.value.has_value(); };
+    snapshot.tuningReadbackReady = (!live.fan || !snapshot.curve.empty()) &&
+        (std::ranges::any_of(live.fields, readable) || !snapshot.curve.empty()) &&
+        std::ranges::none_of(live.fields, [](const Binding& binding) {
+            return tuning(binding.field.group) && binding.supported == true && !binding.field.value;
+        });
     if (live.preset) {
+        snapshot.presetModeKnown = true;
         for (size_t i = 0; i < std::size(presets); ++i) {
             using PresetInterface = IADLXGPUPresetTuning;
             const auto& presetInfo = presets[i];
-            if (read<PresetInterface, adlx_bool>(live.preset, presetInfo.support).value_or(false)) {
-                snapshot.presets.emplace_back(static_cast<int>(i), presetInfo.name);
-                if (read<PresetInterface, adlx_bool>(live.preset, presetInfo.current).value_or(false))
-                    snapshot.currentPreset = static_cast<int>(i);
-            }
+            adlx_bool supported{};
+            const auto supportResult = std::invoke(presetInfo.support, live.preset.GetPtr(), &supported);
+            if (supportResult == ADLX_NOT_SUPPORTED) continue;
+            if (!ok(supportResult)) { snapshot.presetModeKnown = false; continue; }
+            if (!supported) continue;
+            snapshot.presets.emplace_back(static_cast<int>(i), presetInfo.name);
+            const auto active = read<PresetInterface, adlx_bool>(live.preset, presetInfo.current);
+            if (!active || (*active && snapshot.currentPreset)) snapshot.presetModeKnown = false;
+            if (active == true) snapshot.currentPreset = static_cast<int>(i);
         }
+        if (!snapshot.presetModeKnown) snapshot.currentPreset.reset();
     }
 }
 
@@ -1090,15 +1473,10 @@ Metrics Driver::Impl::sample(const std::wstring& key) {
         metricKey_ = key;
         metricGpu_.Release();
         metricSupport_.Release();
-        IADLXGPUListPtr list;
-        if (ok(system_->GetGPUs(&list)) && list)
-            for (adlx_uint i = list->Begin(); i < list->End(); ++i) {
-                IADLXGPUPtr gpu;
-                if (ok(list->At(i, &gpu)) && gpu && keyFor(gpu) == key) {
-                    metricGpu_ = gpu;
-                    break;
-                }
-            }
+        bool complete{};
+        const auto adapters = enumerateGpus(system_, complete);
+        const auto found = std::ranges::find_if(adapters, [&](const auto& entry) { return entry.first.key == key; });
+        if (found != adapters.end()) metricGpu_ = found->second;
         if (metricGpu_) perf_->GetSupportedGPUMetrics(metricGpu_, &metricSupport_);
     }
     IADLXGPUMetricsPtr sample;
@@ -1132,6 +1510,34 @@ Metrics Driver::Impl::sample(const std::wstring& key) {
     readMetric(voltage, &S::IsSupportedGPUVoltage, &M::GPUVoltage);
     if (std::ranges::any_of(metrics.values, [](auto value) { return value.has_value(); })) sampleFailures_ = 0;
     else missed();
+
+    if (!trackingTelemetry_) return metrics;
+    IADLXSystemMetricsSupportPtr systemSupport;
+    IADLXSystemMetricsListPtr systemHistory;
+    IADLXSystemMetricsPtr systemSample;
+    if (ok(perf_->GetSupportedSystemMetrics(&systemSupport)) && systemSupport &&
+        ok(perf_->GetSystemMetricsHistory(2000, 0, &systemHistory)) && systemHistory &&
+        systemHistory->End() > systemHistory->Begin() &&
+        ok(systemHistory->At(systemHistory->End() - 1, &systemSample)) && systemSample) {
+        using SystemSupport = IADLXSystemMetricsSupport;
+        using SystemSample = IADLXSystemMetrics;
+        if (read<SystemSupport, adlx_bool>(systemSupport, &SystemSupport::IsSupportedCPUUsage) == true) {
+            const auto value = read<SystemSample, adlx_double>(systemSample, &SystemSample::CPUUsage);
+            if (value && *value >= 0 && *value <= 100) metrics.values[cpuUsage] = *value;
+        }
+        if (read<SystemSupport, adlx_bool>(systemSupport, &SystemSupport::IsSupportedSystemRAM) == true) {
+            const auto value = read<SystemSample, adlx_int>(systemSample, &SystemSample::SystemRAM);
+            if (value && *value >= 0) metrics.values[systemRamUsed] = *value;
+        }
+    }
+    IADLXFPSListPtr frameHistory;
+    IADLXFPSPtr frames;
+    if (ok(perf_->GetFPSHistory(2000, 0, &frameHistory)) && frameHistory &&
+        frameHistory->End() > frameHistory->Begin() &&
+        ok(frameHistory->At(frameHistory->End() - 1, &frames))) {
+        const auto value = read<IADLXFPS, adlx_int>(frames, &IADLXFPS::FPS);
+        if (value && *value > 0) metrics.values[fps] = *value;
+    }
     return metrics;
 }
 
@@ -1142,7 +1548,7 @@ Operation Driver::Impl::apply(const Edits& edits) {
         return fail(L"The selected GPU is no longer available.");
     const bool curveChanged = edits.curve != edits.oldCurve;
     bool tuningChanged = curveChanged, graphicsChanged = false, displayChanged = false;
-    bool scalingOffVerified = false;
+    bool scalingOffVerified = false, checkRsr = false;
     std::set<std::wstring> seen;
     std::vector<Write> writes;
     std::map<std::wstring, int> targets;
@@ -1186,6 +1592,8 @@ Operation Driver::Impl::apply(const Edits& edits) {
 
     auto fields = edits.fields;
     const auto rank = [&](const Change& change) {
+        if (change.value == 0 && (change.key == L"chill" || change.key == L"boost" || change.key == L"anti-lag"))
+            return -3;
         if (change.key == L"integer-scaling" && change.value == 0) return -3;
         if (change.key == L"gpu-scaling") return change.value == 1 ? -2 : 1;
         if (change.key == L"color-depth") return 2;
@@ -1295,9 +1703,11 @@ Operation Driver::Impl::apply(const Edits& edits) {
             !knownOff(L"morphological-aa"))
             return fail(L"Turn off morphological anti-aliasing before choosing application settings.");
         if (enabling(L"boost") || enabling(L"chill") || enabling(L"sharpening")) {
-            const auto rsr = value(L"rsr");
-            if (rsr == 1) return fail(L"Radeon Super Resolution is active. Disable it in AMD Software before enabling this feature.");
-            if (!rsr && live.rsrSupported != false) return fail(L"Radeon Super Resolution could not be read. Refresh before applying.");
+            checkRsr = true;
+            if (live.snapshot.rsr.enabled == true)
+                return fail(L"Radeon Super Resolution is active. Disable it in AMD Software before enabling this feature.");
+            if (!canChangeRsrConflictingSettings(live.snapshot.rsr))
+                return fail(L"Radeon Super Resolution status could not be verified. Refresh before applying.");
         }
         if (targets.contains(L"vsync") && value(L"vsync") != WFVR_ALWAYS_OFF &&
             live.enhancedSyncSupported != false && value(L"enhanced-sync") != 0)
@@ -1354,9 +1764,12 @@ Operation Driver::Impl::apply(const Edits& edits) {
             [fan, points = before]() mutable { return curveMatches(fan, points); }});
     }
     if (writes.empty()) return fail(L"There are no changes to apply.");
-    fs::path pending;
+    fs::path recovery, pending;
     if (tuningChanged) {
-        if (edits.factory != live.snapshot.factory || edits.preset != live.snapshot.currentPreset ||
+        if (live.snapshot.tuningWriteBlocked)
+            return fail(L"Waiting for the driver to confirm Auto Tuning. Refresh before changing tuning settings.");
+        if (edits.factory != live.snapshot.factory || edits.presetModeKnown != live.snapshot.presetModeKnown ||
+            edits.preset != live.snapshot.currentPreset ||
             edits.automaticMode != live.snapshot.automaticMode)
             return fail(L"The active tuning mode changed in the driver. Review the current values before applying.");
         for (const auto& binding : live.fields) {
@@ -1375,7 +1788,9 @@ Operation Driver::Impl::apply(const Edits& edits) {
                 [fan, points]() mutable { return curveMatches(fan, points) == true; },
                 [fan, points]() mutable { return curveMatches(fan, points); }});
         }
-        pending = savePendingRecovery(recoveryFile(data_, edits.gpu), tuningProfile(live.snapshot));
+        const auto target = std::ranges::find(live.snapshot.devices, edits.gpu, &Device::key);
+        if (target != live.snapshot.devices.end()) recovery = recoveryFile(data_, target->recoveryKey);
+        pending = savePendingRecovery(recovery, tuningProfile(live.snapshot));
         if (pending.empty())
             return fail(L"Could not save the recovery profile. Tuning was not applied.");
     }
@@ -1383,6 +1798,7 @@ Operation Driver::Impl::apply(const Edits& edits) {
     Snapshot updated;
     auto matches = [&](const Snapshot& current, bool applied, bool preflight = false) {
         if (!sameTarget(current, edits, displayChanged)) return false;
+        if (checkRsr && (preflight || applied) && !canChangeRsrConflictingSettings(current.rsr)) return false;
         if (targets.contains(L"color-depth")) {
             const auto before = std::ranges::find(live.snapshot.displays, edits.display, &Display::key);
             const auto after = std::ranges::find(current.displays, edits.display, &Display::key);
@@ -1391,6 +1807,7 @@ Operation Driver::Impl::apply(const Edits& edits) {
         }
         if (tuningChanged && current.curve != (applied && curveChanged ? edits.curve : live.snapshot.curve)) return false;
         if (!applied && tuningChanged && (current.factory != live.snapshot.factory ||
+            current.presetModeKnown != live.snapshot.presetModeKnown ||
             current.currentPreset != live.snapshot.currentPreset || current.automaticMode != live.snapshot.automaticMode))
             return false;
         return std::ranges::all_of(originals, [&](const auto& entry) {
@@ -1419,9 +1836,12 @@ Operation Driver::Impl::apply(const Edits& edits) {
     });
     if (updated.gpu.empty() || (!result.applied && !result.restored))
         updated = inspect(edits.gpu, edits.display).snapshot;
+    if (result.applied && checkRsr && !updated.rsr.enabled && updated.rsr.supported != false &&
+        updated.rsr.discoveryResult != ADLX_NOT_SUPPORTED && updated.rsr.supportResult != ADLX_NOT_SUPPORTED)
+        result.message += L" Radeon Super Resolution status was unavailable.";
     if (!pending.empty()) {
         if (result.applied) {
-            if (!MoveFileExW(pending.c_str(), recoveryFile(data_, edits.gpu).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            if (!MoveFileExW(pending.c_str(), recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                 result.message += L" The recovery snapshot remains in a separate file.";
         } else if (!result.attempted || result.restored) {
             DeleteFileW(pending.c_str());
@@ -1432,48 +1852,191 @@ Operation Driver::Impl::apply(const Edits& edits) {
     return {std::move(updated), std::move(result.message), result.applied};
 }
 
+Operation Driver::Impl::resetShaderCache(const std::wstring& gpu, const std::wstring& display) {
+    auto live = inspect(gpu, display);
+    if (gpu.empty() || !live.gpu || live.snapshot.gpu != gpu)
+        return {std::move(live.snapshot), L"The selected GPU is no longer available."};
+    if (live.snapshot.shaderCache.supported != true || !live.shaderCache)
+        return {std::move(live.snapshot), L"Shader cache reset is unavailable on the selected GPU."};
+    const auto result = live.shaderCache->ResetShaderCache();
+    if (result != ADLX_OK)
+        return {std::move(live.snapshot), L"The AMD driver did not confirm the shader cache reset (ADLX " +
+            std::to_wstring(result) + L")."};
+    return {std::move(live.snapshot), L"AMD driver reports that the shader cache was reset.", true};
+}
+
 Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
     const auto& gpu = expected.gpu;
     const auto& display = expected.display;
     auto live = inspect(gpu, display);
     auto fail = [&](std::wstring text) { return Operation{std::move(live.snapshot), std::move(text)}; };
     if (!live.gpu || live.snapshot.gpu != gpu || !tuning_) return fail(L"The selected GPU is unavailable.");
+    if (live.snapshot.tuningWriteBlocked)
+        return fail(L"Waiting for the driver to confirm Auto Tuning. Refresh before changing tuning settings.");
     if (preset < -1 || (preset == -1 && !live.snapshot.factory) ||
         (preset >= 0 && (!live.preset || !std::ranges::any_of(live.snapshot.presets,
             [&](const auto& entry) { return entry.first == preset; }))))
         return fail(L"This tuning mode is unavailable.");
-    if ((preset == -1 && live.snapshot.factory == true && !live.snapshot.currentPreset &&
-         live.snapshot.automaticMode.value_or(0) == 0) || live.snapshot.currentPreset == preset)
+    if (!live.snapshot.presetModeKnown || !live.snapshot.automaticMode.has_value())
+        return fail(L"The driver could not read the previous tuning mode. Refresh before changing it.");
+    if ((preset == -1 && atFactoryTuning(live.snapshot)) || live.snapshot.currentPreset == preset)
         return fail(L"The requested tuning mode is already active.");
     const auto profile = tuningProfile(live.snapshot);
-    if (profile != tuningProfile(expected) || live.snapshot.factory != expected.factory ||
-        live.snapshot.currentPreset != expected.currentPreset || live.snapshot.automaticMode != expected.automaticMode)
+    if (!sameTuningState(live.snapshot, expected))
         return fail(L"Tuning values or mode changed in the driver. Review them before continuing.");
-    const auto recovery = recoveryFile(data_, gpu);
+    const auto device = std::ranges::find(live.snapshot.devices, gpu, &Device::key);
+    const auto recovery = device != live.snapshot.devices.end() ? recoveryFile(data_, device->recoveryKey) : fs::path{};
     const auto pending = savePendingRecovery(recovery, profile);
     if (pending.empty())
         return fail(L"Could not save the recovery profile. Tuning was not changed.");
-    const auto current = inspect(gpu, display).snapshot;
-    if (current.gpu != gpu || tuningProfile(current) != profile || current.factory != live.snapshot.factory ||
-        current.currentPreset != live.snapshot.currentPreset || current.automaticMode != live.snapshot.automaticMode) {
+    auto current = inspect(gpu, display);
+    if (!current.gpu || (preset >= 0 && !current.preset) ||
+        !sameTuningState(current.snapshot, live.snapshot) || current.snapshot.tuningWriteBlocked) {
         DeleteFileW(pending.c_str());
-        return {current, L"The hardware or tuning state changed before Apply. Review the current values."};
+        return {std::move(current.snapshot), L"The hardware or tuning state changed before Apply. Review the current values."};
     }
-    const auto result = preset == -1 ? tuning_->ResetToFactory(live.gpu)
-        : std::invoke(presets[preset].apply, live.preset.GetPtr());
+    const auto factoryBaseline = autoFactoryBaselines_.find(gpu);
+    const bool restoringAuto = preset == -1 && factoryBaseline != autoFactoryBaselines_.end() &&
+        !live.snapshot.currentPreset && live.snapshot.automaticMode == factoryBaseline->second.completed.automaticMode;
+    const auto result = preset == -1 ? tuning_->ResetToFactory(current.gpu)
+        : std::invoke(presets[preset].apply, current.preset.GetPtr());
     auto updated = inspect(gpu, display).snapshot;
+    if (restoringAuto && result == ADLX_OK) {
+        for (int attempt = 0; attempt < 8 && updated.gpu == gpu &&
+             !sameTuningState(updated, factoryBaseline->second.factory); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            updated = inspect(gpu, display).snapshot;
+        }
+    }
     const bool verified = updated.gpu == gpu && (preset == -1
-        ? updated.factory == true && !updated.currentPreset && updated.automaticMode.value_or(0) == 0
-        : updated.currentPreset == preset);
-    if (result == ADLX_RESET_NEEDED) return {std::move(updated),
-        L"This preset requires an explicit factory reset before retrying. A separate recovery snapshot was saved."};
-    if (!ok(result)) return {std::move(updated), L"Driver returned ADLX " + std::to_wstring(result) +
-        L". Review the current values. A separate recovery snapshot was saved."};
-    if (!verified) return {std::move(updated),
-        L"The driver did not confirm the requested tuning mode. A separate recovery snapshot was saved."};
+        ? atFactoryTuning(updated) && (!restoringAuto || sameTuningState(updated, factoryBaseline->second.factory))
+        : updated.presetModeKnown && updated.currentPreset == preset);
+    if (!ok(result) || !verified) {
+        std::wstring message = result == ADLX_RESET_NEEDED
+            ? L"This preset requires an explicit factory reset before retrying."
+            : ok(result) ? L"The driver did not confirm the requested tuning mode."
+                         : L"Driver returned ADLX " + std::to_wstring(result) + L".";
+        const auto& original = live.snapshot;
+        const bool originalKnown = original.factory && original.presetModeKnown && original.automaticMode.has_value();
+        if (!restoringAuto && originalKnown && !sameTuningState(updated, original) && updated.gpu == gpu && updated.presetModeKnown &&
+            updated.automaticMode == 0 && (atFactoryTuning(original) || original.currentPreset.has_value())) {
+            auto target = inspect(gpu, display);
+            if (sameTuningState(target.snapshot, updated)) {
+                if (atFactoryTuning(original)) tuning_->ResetToFactory(target.gpu);
+                else if (target.preset && std::ranges::any_of(target.snapshot.presets, [&](const auto& entry) {
+                    return entry.first == *original.currentPreset;
+                })) std::invoke(presets[*original.currentPreset].apply, target.preset.GetPtr());
+                updated = inspect(gpu, display).snapshot;
+            }
+        }
+        if (originalKnown && sameTuningState(updated, original)) {
+            DeleteFileW(pending.c_str());
+            message += L" Previous tuning mode and readable values verified.";
+        } else message += L" The previous tuning mode or values could not be verified. A manual recovery snapshot was saved.";
+        return {std::move(updated), std::move(message)};
+    }
+    autoFactoryBaselines_.erase(gpu);
+    if (restoringAuto) {
+        DeleteFileW(pending.c_str());
+        return {std::move(updated), L"Factory settings restored and original readable tuning values verified.", true};
+    }
     const bool promoted = MoveFileExW(pending.c_str(), recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     return {std::move(updated), promoted ? L"Tuning mode applied and verified. Recovery profile saved."
         : L"Tuning mode applied and verified. The recovery snapshot remains in a separate file.", true};
+}
+
+void Driver::Impl::reconcileAutoTuning(Snapshot& snapshot) {
+    if (!autoRun_) return;
+    const auto& run = *autoRun_;
+    const auto completion = run.listener->completion.waitFor(std::chrono::milliseconds(0));
+    if (autoTuningModeVerified(run.baseline, snapshot, run.index, completion)) {
+        if (run.accepted) {
+            autoFactoryBaselines_.insert_or_assign(snapshot.gpu, AutoTuningRestore{run.baseline, snapshot});
+            MoveFileExW(run.pending.c_str(), run.recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        }
+    } else if (completion && std::ranges::none_of(*completion, std::identity{}) && sameTuningState(run.baseline, snapshot)) {
+        DeleteFileW(run.pending.c_str());
+    } else {
+        snapshot.autoTuningPending = true;
+        snapshot.tuningWriteBlocked = !differentTuningGpu(run.baseline, snapshot);
+        return;
+    }
+    autoRun_.reset();
+}
+
+Operation Driver::Impl::startAutoTuning(const Snapshot& expected, AutoTuningMode mode) {
+    using namespace std::chrono_literals;
+    using A = IADLXGPUAutoTuning;
+    constexpr std::array start{&A::StartUndervoltGPU, &A::StartOverclockGPU, &A::StartOverclockVRAM};
+    const auto index = static_cast<size_t>(static_cast<int>(mode)) - 1;
+    auto live = inspect(expected.gpu, expected.display);
+    const auto fail = [&](std::wstring message) { return Operation{std::move(live.snapshot), std::move(message)}; };
+    if (autoRun_) return fail(L"Waiting for the driver to confirm the previous Auto Tuning run.");
+    if (!live.gpu || !live.autoTuning || !canStartAutoTuning(live.snapshot, index) ||
+        !sameTuningState(expected, live.snapshot))
+        return fail(L"Auto Tuning requires the selected GPU to have verified factory settings and support for this mode.");
+    const auto device = std::ranges::find(live.snapshot.devices, live.snapshot.gpu, &Device::key);
+    const auto recovery = device != live.snapshot.devices.end() ? recoveryFile(data_, device->recoveryKey) : fs::path{};
+    const auto pending = savePendingRecovery(recovery, tuningProfile(live.snapshot));
+    if (pending.empty()) return fail(L"Could not save the factory recovery profile. Auto Tuning was not started.");
+    auto target = inspect(expected.gpu, expected.display);
+    if (!target.autoTuning || !canStartAutoTuning(target.snapshot, index) || !sameTuningState(live.snapshot, target.snapshot)) {
+        DeleteFileW(pending.c_str());
+        return {std::move(target.snapshot), L"The selected GPU or tuning state changed before Auto Tuning started."};
+    }
+    autoListeners_.push_back(std::make_unique<AutoTuningListener>());
+    auto* listener = autoListeners_.back().get();
+    const auto result = std::invoke(start[index], target.autoTuning.GetPtr(), listener);
+    const bool rejected = result == ADLX_RESET_NEEDED || result == ADLX_NOT_SUPPORTED ||
+        result == ADLX_INVALID_ARGS || result == ADLX_GPU_INACTIVE || result == ADLX_GPU_IN_USE;
+    const auto completion = listener->completion.waitFor(rejected ? 0s : 90s);
+    auto updated = inspect(expected.gpu, expected.display).snapshot;
+    bool stableReadback = false;
+    if (completion && (*completion)[index]) {
+        // The notification can arrive before all getters reflect the new mode.
+        for (int attempt = 0; attempt < 8 && !stableReadback; ++attempt) {
+            std::this_thread::sleep_for(250ms);
+            auto next = inspect(expected.gpu, expected.display).snapshot;
+            stableReadback = autoTuningModeVerified(live.snapshot, next, index, completion) &&
+                autoTuningReadbackAvailable(live.snapshot, next) && sameTuningState(updated, next);
+            updated = std::move(next);
+        }
+    }
+    const bool modeVerified = autoTuningModeVerified(live.snapshot, updated, index, completion);
+    if (modeVerified) {
+        if (result != ADLX_OK)
+            return {std::move(updated), L"The driver reports this mode active but did not accept the Auto Tuning request "
+                L"(ADLX " + std::to_wstring(result) + L"). The factory recovery snapshot was kept."};
+        autoFactoryBaselines_.insert_or_assign(updated.gpu, AutoTuningRestore{live.snapshot, updated});
+        const bool saved = MoveFileExW(pending.c_str(), recovery.c_str(),
+                                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (stableReadback)
+            return {std::move(updated), saved ? L"Auto Tuning completed. Active mode and readable values verified."
+                : L"Auto Tuning completed and verified. The factory recovery snapshot remains in a separate file.", true};
+        return {std::move(updated), L"The driver reports the selected Auto Tuning mode active. Full verification failed. "
+            L"Use Reset to Factory to restore the saved baseline."};
+    }
+    if ((rejected || (completion && std::ranges::none_of(*completion, std::identity{}))) &&
+        sameTuningState(live.snapshot, updated)) {
+        DeleteFileW(pending.c_str());
+        const auto message = result == ADLX_OK ? L"The driver did not complete the requested Auto Tuning mode."
+            : L"Auto Tuning was rejected by the driver (ADLX " + std::to_wstring(result) + L").";
+        return {std::move(updated), message + L" Original factory tuning values verified."};
+    }
+    autoRun_ = AutoTuningRun{std::move(live.snapshot), index, listener, pending, recovery, result == ADLX_OK};
+    updated.autoTuningPending = updated.tuningWriteBlocked = true;
+    const auto failure = result == ADLX_OK ? L"Auto Tuning completion could not be verified."
+        : L"Auto Tuning status is uncertain (ADLX " + std::to_wstring(result) + L").";
+    return {std::move(updated), failure + L" "
+        L"Tuning changes are paused until the driver reports the result. Refresh to check again."};
+}
+
+Operation Driver::Impl::restoreAutoTuning(const Snapshot& expected, const Snapshot& factory) {
+    const auto run = autoFactoryBaselines_.find(expected.gpu);
+    if (run == autoFactoryBaselines_.end() || !sameTuningState(expected, run->second.completed) ||
+        !sameTuningState(factory, run->second.factory))
+        return {expected, L"The completed Auto Tuning run or original factory settings could not be verified."};
+    return setPreset(expected, -1);
 }
 
 Operation Driver::Impl::changeCustomResolution(const Snapshot& expected, const CustomResolution& mode, bool add) {
@@ -1543,19 +2106,20 @@ Operation Driver::Impl::changeCustomResolution(const Snapshot& expected, const C
 Operation Driver::Impl::changeDisplayGamma(const Snapshot& expected, const DisplayGamma& desired) {
     auto live = inspect(expected.gpu, expected.display);
     const auto fail = [&](std::wstring message) { return Operation{std::move(live.snapshot), std::move(message)}; };
-    if (!sameActiveSignal(expected, live.snapshot) || expected.displayGamma != live.snapshot.displayGamma)
+    if (!sameGammaSignal(expected, live.snapshot) || expected.displayGamma != live.snapshot.displayGamma)
         return fail(L"The display signal or gamma changed. Review the current state before retrying.");
     if (!live.snapshot.displayGamma || !live.gamma)
         return fail(L"Display gamma is unavailable or its previous state cannot be restored.");
     if (desired == *live.snapshot.displayGamma) return fail(L"That gamma is already active.");
     const auto baseline = *live.snapshot.displayGamma;
-    const auto preflight = inspect(expected.gpu, expected.display).snapshot;
-    if (!sameActiveSignal(expected, preflight) || preflight.displayGamma != baseline)
-        return {preflight, L"The display changed before the gamma write. Review the current state."};
-    const auto result = writeDisplayGamma(live.gamma, desired);
+    auto preflight = inspect(expected.gpu, expected.display);
+    if (!sameGammaSignal(expected, preflight.snapshot) || preflight.snapshot.displayGamma != baseline || !preflight.gamma ||
+        !stillWindowsSdr(selectedDisplay(preflight.snapshot)->colorTarget))
+        return {std::move(preflight.snapshot), L"The display changed before the gamma write. Review the current state."};
+    const auto result = writeDisplayGamma(preflight.gamma, desired);
     auto after = inspect(expected.gpu, expected.display);
     const auto verify = [&](const DisplayGamma& state) {
-        return sameActiveSignal(expected, after.snapshot) && after.snapshot.displayGamma == state;
+        return sameGammaSignal(expected, after.snapshot) && after.snapshot.displayGamma == state;
     };
     for (int attempt = 0; attempt < 4 && !verify(desired); ++attempt) {
         Sleep(50);
@@ -1564,8 +2128,8 @@ Operation Driver::Impl::changeDisplayGamma(const Snapshot& expected, const Displ
     if (ok(result) && verify(desired)) return {std::move(after.snapshot), L"Display gamma applied and verified.", true};
     const auto failure = ok(result) ? L"The driver did not verify the requested gamma." :
         L"The driver rejected the gamma change (ADLX " + std::to_wstring(result) + L").";
-    if (!verify(baseline) && sameActiveSignal(expected, after.snapshot) && after.gamma &&
-        windowsDisplaysSdr() == true) {
+    if (!verify(baseline) && sameGammaSignal(expected, after.snapshot) && after.gamma &&
+        stillWindowsSdr(selectedDisplay(after.snapshot)->colorTarget)) {
         writeDisplayGamma(after.gamma, baseline);
         after = inspect(expected.gpu, expected.display);
         for (int attempt = 0; attempt < 4 && !verify(baseline); ++attempt) {
@@ -1577,15 +2141,108 @@ Operation Driver::Impl::changeDisplayGamma(const Snapshot& expected, const Displ
     return {std::move(after.snapshot), failure + L" The previous gamma could not be verified."};
 }
 
-Driver::Driver(bool disabled, fs::path data) : impl_(std::make_unique<Impl>(disabled, std::move(data))) {}
-Driver::~Driver() = default;
-Snapshot Driver::refresh(const std::wstring& gpu, const std::wstring& display, bool reconnect) {
-    return impl_->inspect(gpu, display, reconnect).snapshot;
+Operation Driver::Impl::previewPixelFormat(const Snapshot& expected, int format, const std::function<bool()>& confirm) {
+    auto live = inspect(expected.gpu, expected.display);
+    const auto* original = selectedDisplay(expected);
+    const auto fail = [&](std::wstring message) { return Operation{std::move(live.snapshot), std::move(message)}; };
+    if (!original || original->identity.empty() || original->identity.ends_with(L'|') || !original->pixelFormatValue ||
+        !original->bitsPerChannel || original->refresh <= 0 || original->width <= 0 || original->height <= 0 ||
+        original->desktopWidth <= 0 || original->desktopHeight <= 0 ||
+        !confirm || !sameActiveSignal(expected, live.snapshot))
+        return fail(L"The current display signal could not be verified. Refresh before testing a pixel format.");
+    const auto baseline = *original->pixelFormatValue;
+    const auto exactMonitor = [&](const Snapshot& snapshot) -> const Display* {
+        const auto* selected = selectedDisplay(snapshot);
+        if (!selected || snapshot.gpu != expected.gpu || selected->key != original->key ||
+            selected->gpu != original->gpu || selected->identity != original->identity ||
+            std::ranges::count(snapshot.displays, original->identity, &Display::identity) != 1) return nullptr;
+        return selected;
+    };
+    Display signal = *original;
+    signal.pixelFormat.clear();
+    const auto matches = [&](const Snapshot& snapshot, int value) {
+        const auto* selected = exactMonitor(snapshot);
+        return selected && selected->active() && selected->pixelFormatValue == value &&
+            sameDisplayOutput(signal, *selected) && selected->bitsPerChannel == original->bitsPerChannel &&
+            selected->width == original->width && selected->height == original->height &&
+            selected->orientation == original->orientation &&
+            (!expected.currentResolution || expected.currentResolution == snapshot.currentResolution);
+    };
+    const auto* target = exactMonitor(live.snapshot);
+    if (!target || !live.pixelFormat || !matches(live.snapshot, baseline))
+        return fail(L"The selected display or pixel format changed. Refresh before retrying.");
+    const auto supported = [&](int value) {
+        return std::ranges::find(target->supportedPixelFormatValues, value) != target->supportedPixelFormatValues.end();
+    };
+    if (format == baseline || !supported(format) || !supported(baseline))
+        return fail(L"The requested format or its restore value is unavailable on the current connection.");
+
+    const auto result = live.pixelFormat->SetValue(static_cast<ADLX_PIXEL_FORMAT>(format));
+    const auto settle = [&](int value) {
+        auto current = inspect(expected.gpu, expected.display);
+        for (int attempt = 0; attempt < 8 && !matches(current.snapshot, value); ++attempt) {
+            Sleep(100);
+            current = inspect(expected.gpu, expected.display);
+        }
+        return current;
+    };
+    auto after = settle(ok(result) ? format : baseline);
+    std::wstring failure;
+    if (ok(result) && matches(after.snapshot, format)) {
+        bool keep = false;
+        try { keep = confirm(); }
+        catch (...) { /* A confirmation failure must still restore the display. */ }
+        after = inspect(expected.gpu, expected.display);
+        if (keep && matches(after.snapshot, format))
+            return {std::move(after.snapshot), L"Pixel format kept and verified.", true};
+        failure = keep ? L"The preview signal changed before confirmation." : L"Pixel format preview ended.";
+    } else {
+        failure = ok(result) ? L"The driver did not verify the preview signal." :
+            L"The driver rejected the pixel format (ADLX " + std::to_wstring(result) + L").";
+    }
+
+    for (int attempt = 0; attempt < 9; ++attempt) {
+        if (matches(after.snapshot, baseline))
+            return {std::move(after.snapshot), failure + L" Original pixel format and signal verified."};
+        const auto* restoreTarget = exactMonitor(after.snapshot);
+        if (restoreTarget && restoreTarget->pixelFormatValue &&
+            restoreTarget->pixelFormatValue != format && restoreTarget->pixelFormatValue != baseline)
+            break;
+        if (restoreTarget && after.pixelFormat && restoreTarget->pixelFormatValue != baseline) {
+            after.pixelFormat->SetValue(static_cast<ADLX_PIXEL_FORMAT>(baseline));
+            after = settle(baseline);
+            if (matches(after.snapshot, baseline))
+                return {std::move(after.snapshot), failure + L" Original pixel format restored and verified."};
+            break;
+        }
+        if (attempt < 8) {
+            Sleep(100);
+            after = inspect(expected.gpu, expected.display);
+        }
+    }
+    return {std::move(after.snapshot), failure + L" The original pixel format or signal could not be verified."};
 }
+
+Driver::Driver(bool disabled, fs::path data, std::function<void()> settingsChanged)
+    : impl_(std::make_unique<Impl>(disabled, std::move(data), std::move(settingsChanged))) {}
+Driver::~Driver() = default;
+Snapshot Driver::refresh(const std::wstring& gpu, const std::wstring& display, bool reconnect, const std::wstring& preferredInstance) {
+    return impl_->inspect(gpu, display, reconnect, preferredInstance).snapshot;
+}
+void Driver::setTelemetryTracking(bool enabled) { impl_->setTelemetryTracking(enabled); }
 Metrics Driver::sample(const std::wstring& gpu) { return impl_->sample(gpu); }
 Operation Driver::apply(const Edits& edits) { return impl_->apply(edits); }
+Operation Driver::resetShaderCache(const std::wstring& gpu, const std::wstring& display) {
+    return impl_->resetShaderCache(gpu, display);
+}
 Operation Driver::setPreset(const Snapshot& expected, int preset) {
     return impl_->setPreset(expected, preset);
+}
+Operation Driver::startAutoTuning(const Snapshot& expected, AutoTuningMode mode) {
+    return impl_->startAutoTuning(expected, mode);
+}
+Operation Driver::restoreAutoTuning(const Snapshot& expected, const Snapshot& factory) {
+    return impl_->restoreAutoTuning(expected, factory);
 }
 
 Operation Driver::createCustomResolution(const Snapshot& expected, int width, int height, int refresh) {
@@ -1616,6 +2273,10 @@ Operation Driver::setDisplayGamma(const Snapshot& expected, int exponentMilli) {
 
 Operation Driver::restoreDisplayGamma(const Snapshot& expected, const DisplayGamma& original) {
     return impl_->changeDisplayGamma(expected, original);
+}
+
+Operation Driver::previewPixelFormat(const Snapshot& expected, int format, const std::function<bool()>& confirm) {
+    return impl_->previewPixelFormat(expected, format, confirm);
 }
 
 } // namespace at

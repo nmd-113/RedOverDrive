@@ -11,14 +11,37 @@ namespace at {
 int probe(const fs::path& file, bool disabled) {
     Driver driver(disabled);
     const auto snapshot = driver.refresh({}, {});
+    if (!snapshot.gpu.empty()) driver.setTelemetryTracking(true);
     const auto metrics = driver.sample(snapshot.gpu);
     std::wostringstream out;
     out << L"Status: " << snapshot.status << L"\nADLX: " << snapshot.version << L'\n';
+    const auto& rsr = snapshot.rsr;
+    const auto writeCode = [&](const wchar_t* label, std::optional<int> code) {
+        if (code) out << L"RSR " << label << L": ADLX " << *code << L'\n';
+    };
+    writeCode(L"interface", rsr.discoveryResult);
+    writeCode(L"support query", rsr.supportResult);
+    writeCode(L"enabled query", rsr.enabledResult);
+    const auto& shaderCache = snapshot.shaderCache;
+    out << L"Reset Shader Cache: " << (shaderCache.supported == true ? L"Supported" : L"Unavailable");
+    if (shaderCache.discoveryResult) out << L", interface ADLX " << *shaderCache.discoveryResult;
+    if (shaderCache.supportResult) out << L", support query ADLX " << *shaderCache.supportResult;
+    out << L'\n';
     for (const auto& device : snapshot.devices)
-        out << L"GPU: " << device.name << L", driver " << device.driver << L", " << device.memoryMb << L" MB\n";
+        out << L"GPU: " << device.name << L", driver " << device.driver << L", " << device.memoryMb << L" MB"
+            << (device.key == snapshot.gpu ? L", selected" : L"")
+            << (device.location.empty() ? L"" : L", " + device.location) << L'\n';
     for (const auto& display : snapshot.displays)
         out << L"Display: " << display.name << L", " << display.width << L"x" << display.height << L", " << display.refresh << L" Hz, "
-            << (display.active() ? L"active" : display.desktopAttached == false ? L"inactive" : L"attachment unavailable") << L'\n';
+            << (display.active() ? L"active" : display.desktopAttached == false ? L"inactive" : L"attachment unavailable")
+            << L", color mode: " << displayColorModeName(display.colorMode) << L'\n';
+    const auto display = std::ranges::find(snapshot.displays, snapshot.display, &Display::key);
+    if (display != snapshot.displays.end()) {
+        out << L"Selected display pixel-format control: " <<
+            (display->canChangePixelFormat == true ? L"supported by driver" :
+             display->canChangePixelFormat == false ? L"unsupported on current connection" : L"unavailable") << L'\n';
+        for (const auto& format : display->supportedPixelFormats) out << L"Supported pixel format: " << format << L'\n';
+    }
     out << L"Custom resolutions: ";
     if (snapshot.customResolutionsSupported) out << snapshot.customResolutions.size() << L" saved";
     else out << L"Unavailable. " << snapshot.customResolutionUnavailable;
@@ -48,8 +71,15 @@ int probe(const fs::path& file, bool disabled) {
         out << L'\n';
     }
     out << L"Fan points: " << snapshot.curve.size() << L"\nPresets: " << snapshot.presets.size() << L'\n';
+    if (!snapshot.gpu.empty()) {
+        out << L"Tuning preset status: " << (snapshot.presetModeKnown ? L"readable" : L"unavailable") << L'\n';
+        out << L"Automatic tuning mode: " <<
+            (snapshot.automaticMode ? std::to_wstring(*snapshot.automaticMode) : L"unavailable") << L'\n';
+    }
     constexpr const wchar_t* names[] = {L"Usage (%)", L"Temperature (C)", L"Hotspot (C)", L"GPU clock (MHz)",
-        L"VRAM clock (MHz)", L"Board power (W)", L"Chip power (W)", L"Fan (RPM)", L"VRAM used (MB)", L"Voltage (mV)"};
+        L"VRAM clock (MHz)", L"Board power (W)", L"Chip power (W)", L"Fan (RPM)", L"VRAM used (MB)", L"Voltage (mV)",
+        L"CPU usage (%)", L"System RAM used (MB)", L"Fullscreen FPS"};
+    static_assert(std::size(names) == metricCount);
     for (size_t i = 0; i < metrics.values.size(); ++i)
         if (metrics.values[i]) out << names[i] << L": " << *metrics.values[i] << L'\n';
     const auto report = out.str();

@@ -1,6 +1,66 @@
 # Pre-release development validation
 
-These notes record internal builds that preceded the initial RedOverDrive 0.1 release. Version numbers in this document identify the builds used for testing.
+These notes record internal builds before and after the initial RedOverDrive 0.1 release. Version numbers in the validation sections identify the builds used for testing.
+
+## Changes leading to 0.2
+
+### Regression review
+
+The game profile editor now changes the restore-on-exit option in both directions and clears the draft when the value returns to its saved state. Display writes require an unambiguous monitor ID. The display summary labels dimensions from the current signal separately from the panel's native resolution. On short work areas, the minimum window height follows the monitor's available height. Graphics groups draw dividers between rows only.
+
+An unconfirmed Auto Tuning operation keeps its write guard on the original or ambiguously identified GPU while allowing manual tuning and presets on an independently identified adapter. New Auto Tuning requests wait for the pending operation. The reset verification compares against the recorded factory baseline for the matching automatic tuning mode.
+
+Release passed all seven CTest suites, and Debug passed the profile and transaction checks. The simulated game launch test verifies saving restore-on-exit in both directions. Layout checks covered every page at 100%, simulated 150% and 200%, simulated 200% without driver access, and a simulated 1040-pixel work area at 200%. On the RX 7800 XT, the driver report matched on all 59 lines and the independent Auto Tuning report matched on all 17 lines. The live Undervolt GPU and Reset Shader Cache confirmations were canceled. Results are under `build/validation/recent-recheck`.
+
+### Settings layout
+
+Gaming opens Display settings directly. Global Graphics and game profiles share the order of common and advanced graphics options. Quick Profiles are available in Global Graphics. Game profiles show graphics controls before launch metadata and provide a shortcut to Game Details. Display puts FreeSync and scaling first, with color depth, pixel format and gamma grouped below. Resolutions remain under Display. Tuning groups Auto Tuning and driver presets above manual GPU, VRAM, fan and power controls. [AMD graphics organization](https://www.amd.com/en/resources/support-articles/faqs/DH3-012.html) · [AMD tuning organization](https://www.amd.com/en/resources/support-articles/faqs/DH3-020.html)
+
+The layout and section links passed on the RX 7800 XT at the minimum window size at 100% scaling and in a separate build with initial layout scaled to 150%. All seven Release CTest suites passed.
+
+The follow-up checked all pages and subpages at 880 × 580 logical pixels, including local, Epic and Steam game profiles. It used the production build at 100%, a separate build with simulated initial layout at 150% and 200%, and a 200% run with driver access disabled. The game preset actions now fit at the minimum window size, Epic profile actions have space between rows, Smart Technology shortcuts are visible without scrolling, and the System GPU entry places the device type and PCI location on a separate line.
+
+### ADLX Auto Tuning
+
+Performance → Tuning makes each supported Auto Tuning mode available when the selected GPU reports factory tuning, no active preset or automatic mode, and a readable tuning baseline. The worker saves a recovery profile and checks the same GPU again before calling ADLX. A completion event and fresh driver reads verify the result. Unresolved operations retain the recovery file and pause tuning writes. A factory reset after Auto Tuning compares the new values with the recorded baseline.
+
+On the RX 7800 XT with the Driver Only installation (32.0.32029.2010, ADLX 1.5.0.124), Undervolt GPU completed and passed readback in 282 ms. The driver reported 1150 → 1125 → 1150 mV, with factory mode active again after reset. The only other difference while Undervolt was active was the tuning-mode status. All 60 initial and restored report lines matched in a separate process, and the independent capability probe confirmed all three automatic modes inactive after restoration. GPU and VRAM overclock were queried only. The production UI showed Undervolt available at factory, and the confirmation defaulted to No. All seven CTest suites passed.
+
+### Earlier audit follow-up
+
+The local candidate records RSR query results and lets the Driver Only failure observed on the RX 7800 XT reach the normal graphics transaction. A confirmed RSR conflict still blocks Apply. Tuning recovery verifies the previous factory or preset mode when ADLX exposes enough information. A previous automatic tuning result may require manual recovery.
+
+Gaming applies saved graphics before opening a game. Windows launch failures trigger guarded restoration. Direct EXE launches support opt-in restoration when their process exits. Steam uses the manual restore action. The app preserves older game library formats and writes the new format when a game enables restoration on exit.
+
+Global Graphics and Display can export readable controls and stage supported values from a backup. The display workflow requires the same identified monitor. Metrics adds CPU and RAM usage, fullscreen FPS when the driver reports it, and an on-demand CSV session log. VRAM timing options come from ADLX's supported-mode list.
+
+The release gates include driver readback and restoration for new hardware writes, actual Steam launch, and additional GPU and Adrenalin configurations. Pixel Format now uses a timed preview backed by a driver readback. The confirmation deadline is enforced on the driver worker, so expiration can trigger restoration even when the preview cannot be seen. Native executable-level driver profiles still require a verified public API.
+
+On the RX 7800 XT with Driver Only and the VG27A connected by DisplayPort, an independent reader confirmed RGB 4:4:4 Limited during the preview and RGB 4:4:4 Full after the interface reverted it at 15.17 seconds. The after-restore probe matched 59 baseline lines. Separate live tests read back and restored VRAM timing, Chill, Boost, and Image Sharpening after each change. CTest passed all four suites, including Keep, Revert, and timeout on the simulated driver.
+
+Graphics and tuning now request a batched refresh when ADLX delivers a notification. Returning to the window also schedules a read. Both paths wait for pending edits and active driver operations. The RX 7800 XT Driver Only runtime delivered zero notifications to an independent observer during the Chill and power limit apply-and-restore tests. Independent reads matched all 58 baseline lines after each change was restored. The simulated driver covers the notification burst, preservation of pending edits, and the window activation fallback.
+
+Display reports Windows color mode for each identified monitor. SDR gamma requires a one-to-one match between the ADLX display and an active Windows target. The driver rechecks that specific SDR target immediately before a gamma write or rollback. The RX 7800 XT Driver Only installation labeled both extended ADLX desktops as duplicates, so the app verifies that Windows assigns each monitor a separate source. The matcher tests cover identical extended monitors, ambiguous mappings, and shared sources.
+
+On the RX 7800 XT, the hardware test temporarily extended the desktop and enabled HDR on the Samsung. Windows and RedOverDrive both reported HDR for Samsung and SDR for VG27A. Gamma was unavailable when Samsung was selected. On VG27A the driver read back 2.390 after a 0.010 decrease, then read all five original coefficients at 2.400 after restoration. The test restored and verified the Samsung HDR preference and the Windows layout. The final independent driver probe matched all 60 baseline lines.
+
+The GPU picker distinguishes same-model adapters by number, type, and Windows bus location where available. Explicit selection persists through a verified Windows device instance ID. Driver transactions use an exact session identity, including LUID when the runtime exposes it. An unavailable selection requires choosing an available adapter. Tuning recovery files use a stable instance key when verified and retain lookup for unambiguous older recovery files.
+
+Two simulated identical GPUs verified both game Launch buttons, parent and child writes, readback from the correct adapter, restoration on the original adapter, saved selection across a changed runtime key, and refusal to launch when the selected GPU disappears. A separate live portable run on the RX 7800 XT applied a saved Image Sharpening setting through Launch, read back On from the driver, and restored Off through **Restore Previous Graphics**. All 60 driver report lines matched the original state. Physical multi-GPU and hybrid systems remain outside this run.
+
+**Gaming → Scan Games** now discovers Steam, Epic Games, and GOG through local installation records. Epic launches through its registered protocol. GOG starts the registered executable with its saved arguments. Discovery preserves existing profiles and uses store IDs to reconcile moved installations. The library format retains support for older files. The explicit scan covers all three stores, and the startup preference continues to control Steam discovery. [Epic Games installation records](https://github.com/JosefNemec/PlayniteExtensions/blob/master/source/Libraries/EpicLibrary/EpicLauncher.cs) · [GOG installation records](https://github.com/VantaCode420/SmartHdrManager/blob/main/Library.cs)
+
+Release x64 passed all six CTest suites. Fixtures covered incomplete and malformed records, duplicate discovery, GOG relocation, and a GOG executable launched with saved arguments after a verified graphics preset. A portable UI scan preserved a customized profile and removed the standard Steamworks entry from its test library. Epic Games and GOG were validated with fixtures because the corresponding clients were unavailable on this system.
+
+**Gaming → Global Graphics → Reset Shader Cache** is a separate action with explicit confirmation and No as the default. RedOverDrive rechecks the exact GPU and current ADLX support before calling the driver. On the RX 7800 XT with driver 32.0.32029.2010 and ADLX 1.5.0.124, both interface discovery and the read-only support query returned 0 and the button was enabled. The physical cache was left in place. [AMD Reset Shader Cache interface](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/3d-graphics/iadlx3dresetshadercache/)
+
+A read-only native game profile investigation on the RX 7800 XT Driver Only configuration found the public ADL profile creation and assignment entry points in the installed runtime. `GetCustomization` read 24 driver areas from the system database and one from the user database. Public executable lookup returned existing system records in `CHILL`, `RIS`, and `DELAG`. The examined settings exposed property names and types, with no enumerated values or documented mapping to RedOverDrive's graphics controls. The public ADL application-list documentation also describes a dependency on an internal AMD structure. ADLX graphics setters take a GPU target and provide no executable scope. [AMD ADL Application Profiles](https://gpuopen-librariesandsdks.github.io/adl/group__APPPROFILESAPI.html) · [AMD ADLX 3D settings](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/3d-graphics/iadlx3dsettingsservices/)
+
+Native profile editing remains blocked until a supported property and its values can be verified to affect only the intended executable. Reading a stored record alone does not demonstrate that a running game consumes the override. The diagnostic invoked only context initialization, public queries, and context cleanup. All 60 driver report lines matched before and after the probes. Local evidence is under `build/validation/native-game-profiles`.
+
+A read-only Auto Tuning probe on the RX 7800 XT Driver Only configuration queried ADLX 1.5.0.124 directly. `GetAutoTuning` and its typed interface both succeeded. GPU undervolt, GPU overclock and VRAM overclock each returned support and an inactive state. `IsAtFactory` was true. Quiet and Balanced were available and inactive. The independent RedOverDrive report matched all 60 baseline lines, including configured GPU and VRAM frequencies, voltage, power limit and fan settings. The probe did not call an Auto Tuning start method, an ADLX setter, or `ResetToFactory`. Evidence is under `build/validation/auto-tuning-read-only`. [AMD Auto Tuning interface](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/gpu-tuning/iadlxgpuautotuning/)
+
+The read-only probe preceded the live Undervolt GPU test and factory restoration recorded above. The completion event provides mode flags. ADLX exposes no documented cancellation method or exact generated calibration through that event. [AMD completion event](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/gpu-tuning/iadlxgpuautotuningcompleteevent/) · [AMD ResetToFactory](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/gpu-tuning/iadlxgputuningservices/resettofactory/)
 
 ## Release x64 validation
 

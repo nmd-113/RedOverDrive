@@ -1,8 +1,10 @@
 #include "../src/driver.h"
+#include "../src/auto_tuning.h"
 #include "../src/storage.h"
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,7 +19,8 @@ const Field* findField(const Snapshot& snapshot, std::wstring_view key) {
 }
 
 bool sameMode(const Snapshot& lhs, const Snapshot& rhs) {
-    return lhs.factory == rhs.factory && lhs.currentPreset == rhs.currentPreset && lhs.automaticMode == rhs.automaticMode;
+    return lhs.factory == rhs.factory && lhs.presetModeKnown == rhs.presetModeKnown &&
+        lhs.currentPreset == rhs.currentPreset && lhs.automaticMode == rhs.automaticMode;
 }
 
 std::wstring identity(const Snapshot& snapshot) {
@@ -28,7 +31,13 @@ std::wstring identity(const Snapshot& snapshot) {
 bool sameValues(const Snapshot& lhs, const Snapshot& rhs) {
     if (lhs.gpu != rhs.gpu || lhs.display != rhs.display || identity(lhs) != identity(rhs) || lhs.curve != rhs.curve ||
         lhs.fields.size() != rhs.fields.size() || lhs.customResolutions != rhs.customResolutions ||
-        lhs.currentResolution != rhs.currentResolution || lhs.displayGamma != rhs.displayGamma) return false;
+        lhs.currentResolution != rhs.currentResolution || lhs.displayGamma != rhs.displayGamma ||
+        lhs.displays.size() != rhs.displays.size()) return false;
+    for (const auto& screen : lhs.displays) {
+        const auto other = std::ranges::find(rhs.displays, screen.key, &Display::key);
+        if (other == rhs.displays.end() || screen.identity != other->identity || screen.colorMode != other->colorMode ||
+            screen.colorTarget != other->colorTarget || screen.desktopAttached != other->desktopAttached) return false;
+    }
     const auto left = std::ranges::find(lhs.displays, lhs.display, &Display::key);
     const auto right = std::ranges::find(rhs.displays, rhs.display, &Display::key);
     if (left != lhs.displays.end() && (right == rhs.displays.end() || !sameDisplayOutput(*left, *right) ||
@@ -50,6 +59,7 @@ Edits begin(const Snapshot& state) {
     edits.oldCurve = edits.curve = state.curve;
     edits.factory = state.factory;
     edits.preset = state.currentPreset;
+    edits.presetModeKnown = state.presetModeKnown;
     edits.automaticMode = state.automaticMode;
     return edits;
 }
@@ -57,8 +67,12 @@ Edits begin(const Snapshot& state) {
 void report(const Snapshot& state) {
     std::wcout << L"Driver: " << state.status << L" ADLX " << state.version << L"\n";
     for (const auto& gpu : state.devices) std::wcout << gpu.name << L" driver " << gpu.driver << L"\n";
+    for (const auto& screen : state.displays)
+        std::wcout << L"Color mode (" << screen.name << (screen.active() ? L", active): " : L", inactive or unverified): ")
+                   << displayColorModeName(screen.colorMode) << L"\n";
     const auto display = std::ranges::find(state.displays, state.display, &Display::key);
-    if (display != state.displays.end()) std::wcout << L"Display: " << display->name << L"\n";
+    if (display != state.displays.end())
+        std::wcout << L"Display: " << display->name << L"\nPixel format: " << display->pixelFormat << L"\n";
     if (state.currentResolution) {
         const auto& mode = *state.currentResolution;
         std::wcout << L"Active mode: " << mode.width << L"x" << mode.height << L" at " << mode.refresh << L" Hz\n";
@@ -119,6 +133,41 @@ bool restore(Driver& driver, const Snapshot& before, const Snapshot& after, bool
         }
     }
     return sameMode(before, restored) && sameValues(before, restored);
+}
+
+int exerciseAutoUndervolt(Driver& driver, const Snapshot& before) {
+    if (!canStartAutoTuning(before, 0)) {
+        std::wcout << L"SKIP: verified factory readback or Undervolt GPU support is unavailable.\n";
+        return 3;
+    }
+    const auto start = GetTickCount64();
+    std::wcout << L"Starting only Undervolt GPU on the selected RX 7800 XT.\n" << std::flush;
+    const auto result = driver.startAutoTuning(before, AutoTuningMode::undervoltGpu);
+    const auto returned = GetTickCount64();
+    std::wcout << L"ADLX operation (" << returned - start << L" ms): " << result.message << L"\n" << std::flush;
+    auto active = driver.refresh(before.gpu, before.display);
+    while (active.autoTuningPending && GetTickCount64() - returned < 120000) {
+        Sleep(1000);
+        active = driver.refresh(before.gpu, before.display);
+    }
+    std::wcout << L"After Auto Tuning (" << GetTickCount64() - start << L" ms):\n";
+    report(active);
+    if (sameMode(before, active) && sameValues(before, active) && !active.autoTuningPending) {
+        std::wcout << L"Undervolt did not remain active. Original settings match.\n";
+        return 5;
+    }
+    const bool verified = active.gpu == before.gpu && active.automaticMode == static_cast<int>(AutoTuningMode::undervoltGpu) &&
+        !active.autoTuningPending && active.presetModeKnown && !active.currentPreset &&
+        autoTuningReadbackAvailable(before, active);
+    const auto restored = driver.restoreAutoTuning(active, before);
+    std::wcout << L"Restore: " << restored.message << L"\n";
+    const auto after = driver.refresh(before.gpu, before.display);
+    std::wcout << L"After restore:\n";
+    report(after);
+    const bool matched = sameMode(before, after) && sameValues(before, after) && !after.autoTuningPending;
+    std::wcout << (matched ? L"Original GPU tuning, graphics and display readback match the baseline.\n" :
+        L"RESTORE COULD NOT BE VERIFIED.\n");
+    return !(restored.applied && matched) ? 4 : !verified ? 5 : 0;
 }
 
 bool backupDisplay(const fs::path& file, const Snapshot& state) {
@@ -226,31 +275,78 @@ int exerciseGamma(Driver& driver, const Snapshot& before) {
     std::wcout << (isRestored ? L"Exact original gamma and driver settings verified.\n" : L"RESTORE COULD NOT BE VERIFIED.\n");
     return !isRestored ? 4 : !verified ? 5 : 0;
 }
+
+int exercisePixelFormat(Driver& driver, const Snapshot& before) {
+    const auto screen = std::ranges::find(before.displays, before.display, &Display::key);
+    if (screen == before.displays.end() || screen->pixelFormat != L"RGB 4:4:4 Full" ||
+        screen->supportedPixelFormats.size() != screen->supportedPixelFormatValues.size()) {
+        std::wcout << L"SKIP: a verified full-range RGB baseline was not available.\n";
+        return 3;
+    }
+    const auto limited = std::ranges::find(screen->supportedPixelFormats, L"RGB 4:4:4 Limited");
+    if (limited == screen->supportedPixelFormats.end()) {
+        std::wcout << L"SKIP: the driver did not list limited-range RGB for this display.\n";
+        return 3;
+    }
+    const int format = screen->supportedPixelFormatValues[limited - screen->supportedPixelFormats.begin()];
+    bool verified = false;
+    std::wcout << L"Preview: RGB 4:4:4 Full -> RGB 4:4:4 Limited.\n" << std::flush;
+    const auto result = driver.previewPixelFormat(before, format, [&] {
+        const auto fresh = driver.refresh(before.gpu, before.display);
+        const auto active = std::ranges::find(fresh.displays, fresh.display, &Display::key);
+        verified = fresh.gpu == before.gpu && fresh.display == before.display && identity(fresh) == identity(before) &&
+            active != fresh.displays.end() && active->pixelFormatValue == format;
+        if (active != fresh.displays.end()) std::wcout << L"Preview read-back: " << active->pixelFormat << L"\n" << std::flush;
+        return false;
+    });
+    std::wcout << L"Preview result: " << result.message << L"\n";
+    const auto restored = driver.refresh(before.gpu, before.display);
+    const auto active = std::ranges::find(restored.displays, restored.display, &Display::key);
+    const bool isRestored = sameValues(before, restored) && sameMode(before, restored) &&
+        active != restored.displays.end() && active->pixelFormatValue == screen->pixelFormatValue;
+    if (active != restored.displays.end()) std::wcout << L"Restored read-back: " << active->pixelFormat << L"\n";
+    std::wcout << (isRestored ? L"Original display and driver settings verified.\n" : L"RESTORE COULD NOT BE VERIFIED.\n");
+    return !isRestored ? 4 : !verified || result.applied ? 5 : 0;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     std::error_code error;
-    constexpr std::array<std::wstring_view, 13> actions{L"read", L"core-min", L"core-max", L"core-voltage",
+    constexpr std::wstring_view actions[]{L"read", L"watch-settings", L"core-min", L"core-max", L"core-voltage",
         L"memory-max", L"fan-curve", L"fan-zero", L"power-limit", L"freesync", L"preset-quiet", L"preset-balanced",
-        L"custom-resolution", L"display-gamma"};
-    if (argc != 3 || !at::fs::is_directory(argv[1], error) || std::ranges::find(actions, argv[2]) == actions.end()) {
+        L"custom-resolution", L"display-gamma", L"display-gamma-mixed-hdr", L"pixel-format", L"memory-timing", L"chill", L"boost", L"sharpening",
+        L"auto-undervolt"};
+    if (argc != 3 || !at::fs::is_directory(argv[1], error) || std::ranges::find(actions, argv[2]) == std::end(actions)) {
         std::wcerr << L"Usage: RedOverDriveHardwareChecks <isolated-directory> <";
-        for (size_t i = 0; i < actions.size(); ++i) std::wcerr << (i ? L"|" : L"") << actions[i];
+        for (size_t i = 0; i < std::size(actions); ++i) std::wcerr << (i ? L"|" : L"") << actions[i];
         std::wcerr << L">\n";
         return 2;
     }
-    Driver driver(false, argv[1]);
     const std::wstring_view operation = argv[2];
+    std::atomic_uint notifications{};
+    std::function<void()> observe;
+    if (operation == L"watch-settings") observe = [&] { ++notifications; };
+    Driver driver(false, argv[1], std::move(observe));
     auto before = driver.refresh({}, {});
-    for (const auto& screen : before.displays) {
-        if (screen.width > 0 && screen.refresh > 0 && screen.gpu == before.gpu) {
-            before = driver.refresh(before.gpu, screen.key);
-            break;
-        }
-    }
+    const bool mixedHdr = operation == L"display-gamma-mixed-hdr";
+    const bool displayTest = operation == L"custom-resolution" || operation == L"display-gamma" || mixedHdr || operation == L"pixel-format";
+    const auto monitor = std::ranges::find_if(before.displays, [&](const Display& screen) {
+        return screen.active() && screen.width > 0 && screen.refresh > 0 && screen.gpu == before.gpu &&
+            (!displayTest || screen.name == L"VG27A");
+    });
+    if (monitor != before.displays.end()) before = driver.refresh(before.gpu, monitor->key);
     report(before);
     if (operation == L"read") return before.gpu.empty() ? 2 : 0;
-    if (operation == L"custom-resolution" || operation == L"display-gamma") {
+    if (operation == L"watch-settings") {
+        if (before.gpu.empty()) return 2;
+        const auto initial = notifications.load();
+        std::wcout << L"Watching for ADLX settings changes for six seconds.\n" << std::flush;
+        Sleep(6000);
+        const auto received = notifications.load() - initial;
+        std::wcout << L"ADLX settings notifications: " << received << L"\n";
+        return received ? 0 : 3;
+    }
+    if (displayTest) {
         const auto screen = std::ranges::find(before.displays, before.display, &Display::key);
         if (before.devices.size() != 1 || before.devices.front().name.find(L"RX 7800 XT") == std::wstring::npos ||
             screen == before.displays.end() || screen->name != L"VG27A" || !screen->canConfigure() ||
@@ -258,10 +354,27 @@ int wmain(int argc, wchar_t** argv) {
             std::wcout << L"SKIP: the RX 7800 XT / VG27A baseline could not be established and backed up.\n";
             return 3;
         }
+        if (mixedHdr) {
+            const auto secondary = std::ranges::find_if(before.displays, [&](const Display& candidate) {
+                return candidate.key != before.display && candidate.active() && candidate.colorMode == DisplayColorMode::hdr;
+            });
+            if (screen->colorMode != DisplayColorMode::sdr || secondary == before.displays.end()) {
+                std::wcout << L"SKIP: the app could not confirm the requested mixed SDR/HDR layout.\n";
+                return 3;
+            }
+            const auto hdr = driver.refresh(before.gpu, secondary->key);
+            if (hdr.display != secondary->key || hdr.displayGamma ||
+                hdr.displayGammaUnavailable != L"Switch the selected display to SDR in Windows to adjust gamma.") {
+                std::wcout << L"Selected HDR display did not report gamma as blocked.\n";
+                return 5;
+            }
+            std::wcout << L"Selected HDR display blocks gamma; selected SDR display keeps it available.\n";
+        }
+        if (operation == L"pixel-format") return exercisePixelFormat(driver, before);
         return operation == L"custom-resolution" ? exerciseResolution(driver, before) : exerciseGamma(driver, before);
     }
     if (before.devices.size() != 1 || before.devices.front().name.find(L"RX 7800 XT") == std::wstring::npos ||
-        before.factory != true || before.automaticMode.value_or(0) != 0 ||
+        before.factory != true || !before.presetModeKnown || before.currentPreset || before.automaticMode != 0 ||
         !writeProfile(fs::path(argv[1]) / (std::wstring(operation) + L"-original.atprofile"), tuningProfile(before))) {
         std::wcout << L"SKIP: the RX 7800 XT factory baseline could not be established or backed up.\n";
         return 3;
@@ -278,6 +391,7 @@ int wmain(int argc, wchar_t** argv) {
         std::wcout << L"SKIP: the GPU is busy, warm, or telemetry is unavailable.\n";
         return 3;
     }
+    if (operation == L"auto-undervolt") return exerciseAutoUndervolt(driver, before);
     auto edits = begin(before);
     const int preset = operation == L"preset-quiet" ? 1 : operation == L"preset-balanced" ? 2 : -1;
     const bool presetTest = preset >= 0;
@@ -311,7 +425,16 @@ int wmain(int argc, wchar_t** argv) {
         else if (operation == L"memory-max" && field->range.step <= 2)
             next += from == field->range.minimum ? field->range.step : -field->range.step;
         else if ((operation == L"freesync" || operation == L"fan-zero") && from == 1) next = 0;
-        if (next == from || !field->range.accepts(next)) { std::wcout << L"SKIP: no conservative increment.\n"; return 3; }
+        else if ((operation == L"chill" || operation == L"boost" || operation == L"sharpening") && from == 0) next = 1;
+        else if (operation == L"memory-timing") {
+            const auto original = field->optionIndex(from);
+            const auto fast = std::ranges::find(field->options, L"Fast timing");
+            if (original && field->options[*original] == L"Default" && fast != field->options.end()) {
+                next = field->optionValue(static_cast<size_t>(fast - field->options.begin()));
+                std::wcout << L"Idle-only timing test: Default -> Fast timing.\n";
+            }
+        }
+        if (next == from || !field->accepts(next)) { std::wcout << L"SKIP: no conservative increment.\n"; return 3; }
         edits.fields.push_back({field->key, from, next});
         std::wcout << field->key << L": " << from << L" -> " << next << L"\n";
     }

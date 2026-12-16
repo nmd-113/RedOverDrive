@@ -1,7 +1,9 @@
 #include "storage.h"
 #include "app_identity.h"
+#include "launcher_scan.h"
 
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -92,14 +94,29 @@ bool validGameGraphics(const GameGraphicsProfile& graphics) {
 bool validGame(const Game& game) {
     if (game.name.empty() || game.arguments.size() > 240 || !cleanText(game.name) ||
         !cleanText(game.note) || !cleanText(game.arguments) || !cleanText(game.target)) return false;
-    if (game.steam) return steamId(game.target);
+    if (game.source == GameSource::epic) {
+        if (game.steam || !validEpicId(game.storeId) || !game.arguments.empty()) return false;
+    } else if (game.source == GameSource::gog) {
+        if (game.steam || game.storeId.empty() || game.storeId.size() > 20 ||
+            game.storeId.find_first_not_of(L"0123456789") != game.storeId.npos) return false;
+    } else if (game.source != GameSource::local || !game.storeId.empty()) return false;
+    if (game.usesLauncher() && game.restoreGraphicsOnExit) return false;
+    if (game.steam) return game.source == GameSource::local && steamId(game.target);
     const fs::path target(game.target);
     return target.is_absolute() && _wcsicmp(target.extension().c_str(), L".exe") == 0;
 }
 
+bool sameGameTarget(const Game& left, const Game& right) {
+    return left.steam == right.steam && CompareStringOrdinal(left.target.c_str(), -1, right.target.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+bool sameStoreGame(const Game& left, const Game& right) {
+    return !left.storeId.empty() && left.source == right.source && left.storeId == right.storeId;
+}
+
 bool duplicateGame(const Game& game, const std::vector<Game>& games, size_t before) {
     return std::ranges::any_of(games.begin(), games.begin() + static_cast<std::ptrdiff_t>(before), [&](const Game& row) {
-        return game.steam == row.steam && CompareStringOrdinal(game.target.c_str(), -1, row.target.c_str(), -1, TRUE) == CSTR_EQUAL;
+        return sameGameTarget(game, row) || sameStoreGame(game, row);
     });
 }
 
@@ -200,14 +217,19 @@ Preferences readPreferences(const fs::path& file, bool* unreadable) {
     std::wstring header;
     Preferences prefs;
     if (!(in >> header >> prefs.intervalMs >> prefs.monitorHome >> prefs.maximize) ||
-        (header != L"AT-PREFS-1" && header != L"AT-PREFS-2") ||
+        (header != L"AT-PREFS-1" && header != L"AT-PREFS-2" && header != L"AT-PREFS-3") ||
         (prefs.intervalMs != 1000 && prefs.intervalMs != 1500 && prefs.intervalMs != 3000 && prefs.intervalMs != 5000))
         return {};
-    if (header == L"AT-PREFS-2") {
+    if (header != L"AT-PREFS-1") {
         int page{};
         if (!(in >> prefs.pauseInBackground >> prefs.scanSteamOnOpen >> page) ||
             page < 0 || page > static_cast<int>(StartPage::settings)) return {};
         prefs.startPage = static_cast<StartPage>(page);
+    }
+    if (header == L"AT-PREFS-3") {
+        in >> std::ws;
+        if (in.peek() != L'"' || !(in >> std::quoted(prefs.preferredGpu)) || prefs.preferredGpu.size() >= MAX_DEVICE_ID_LEN ||
+            std::ranges::any_of(prefs.preferredGpu, [](wchar_t c) { return c < L' ' || c == L'\x7f'; })) return {};
     }
     in >> std::ws;
     if (!in.eof()) return {};
@@ -217,8 +239,12 @@ Preferences readPreferences(const fs::path& file, bool* unreadable) {
 
 bool writePreferences(const fs::path& file, const Preferences& prefs) {
     std::wostringstream out;
-    out << L"\uFEFFAT-PREFS-2\n" << prefs.intervalMs << L' ' << prefs.monitorHome << L' ' << prefs.maximize << L' ' <<
-        prefs.pauseInBackground << L' ' << prefs.scanSteamOnOpen << L' ' << static_cast<int>(prefs.startPage) << L'\n';
+    if (prefs.preferredGpu.size() >= MAX_DEVICE_ID_LEN ||
+        std::ranges::any_of(prefs.preferredGpu, [](wchar_t c) { return c < L' ' || c == L'\x7f'; })) return false;
+    out << (prefs.preferredGpu.empty() ? L"\uFEFFAT-PREFS-2\n" : L"\uFEFFAT-PREFS-3\n") << prefs.intervalMs <<
+        L' ' << prefs.monitorHome << L' ' << prefs.maximize << L' ' << prefs.pauseInBackground << L' ' <<
+        prefs.scanSteamOnOpen << L' ' << static_cast<int>(prefs.startPage) << L'\n';
+    if (!prefs.preferredGpu.empty()) out << std::quoted(prefs.preferredGpu) << L'\n';
     return atomicWrite(file, out.str());
 }
 
@@ -228,14 +254,15 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
     std::wstring header;
     size_t count{};
     if (!(in >> header >> count) ||
-        (header != L"AT-GAMES-1" && header != L"AT-GAMES-2" && header != L"AT-GAMES-3") || count > 1000) return {};
+        (header != L"AT-GAMES-1" && header != L"AT-GAMES-2" && header != L"AT-GAMES-3" &&
+         header != L"AT-GAMES-4" && header != L"AT-GAMES-5") || count > 1000) return {};
     std::vector<Game> games;
     for (size_t i = 0; i < count; ++i) {
         Game game;
         if (!(in >> game.steam >> game.lastLaunch >> std::quoted(game.name) >>
               std::quoted(game.target) >> std::quoted(game.note))) return {};
         if (header != L"AT-GAMES-1" && !(in >> std::quoted(game.arguments))) return {};
-        if (header == L"AT-GAMES-3") {
+        if (header == L"AT-GAMES-3" || header == L"AT-GAMES-4" || header == L"AT-GAMES-5") {
             bool hasGraphics{};
             if (!(in >> hasGraphics)) return {};
             if (hasGraphics) {
@@ -253,6 +280,12 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
                 game.graphics = std::move(graphics);
             }
         }
+        if ((header == L"AT-GAMES-4" || header == L"AT-GAMES-5") && !(in >> game.restoreGraphicsOnExit)) return {};
+        if (header == L"AT-GAMES-5") {
+            int source{};
+            if (!(in >> source >> std::quoted(game.storeId)) || source < 0 || source > static_cast<int>(GameSource::gog)) return {};
+            game.source = static_cast<GameSource>(source);
+        }
         if (!validGame(game) || duplicateGame(game, games, games.size())) return {};
         games.push_back(std::move(game));
     }
@@ -264,9 +297,13 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable) {
 
 bool writeLibrary(const fs::path& file, const std::vector<Game>& games) {
     if (games.size() > 1000) return false;
-    const bool hasProfiles = std::ranges::any_of(games, [](const Game& game) { return game.graphics.has_value(); });
+    const bool hasSource = std::ranges::any_of(games, [](const Game& game) { return game.source != GameSource::local; });
+    const bool hasExitRestore = hasSource || std::ranges::any_of(games, &Game::restoreGraphicsOnExit);
+    const bool hasProfiles = hasExitRestore || std::ranges::any_of(games, [](const Game& game) { return game.graphics.has_value(); });
     std::wostringstream out;
-    out << (hasProfiles ? L"\uFEFFAT-GAMES-3\n" : L"\uFEFFAT-GAMES-2\n") << games.size() << L'\n';
+    out << (hasSource ? L"\uFEFFAT-GAMES-5\n" : hasExitRestore ? L"\uFEFFAT-GAMES-4\n" :
+        hasProfiles ? L"\uFEFFAT-GAMES-3\n" : L"\uFEFFAT-GAMES-2\n")
+        << games.size() << L'\n';
     for (size_t i = 0; i < games.size(); ++i) {
         const auto& game = games[i];
         if (!validGame(game) || duplicateGame(game, games, i)) return false;
@@ -279,17 +316,31 @@ bool writeLibrary(const fs::path& file, const std::vector<Game>& games) {
                 << L' ' << game.graphics->values.size();
             for (const auto& [key, value] : game.graphics->values) out << L' ' << key << L' ' << value;
         }
+        if (hasExitRestore) out << L' ' << game.restoreGraphicsOnExit;
+        if (hasSource) out << L' ' << static_cast<int>(game.source) << L' ' << std::quoted(game.storeId);
         out << L'\n';
     }
     return atomicWrite(file, out.str());
 }
 
-std::vector<Game> scanSteam() {
+bool validEpicId(std::wstring_view id) {
+    constexpr std::wstring_view characters = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    if (id.empty() || id.size() > 384 || id.front() == L':' || id.back() == L':' ||
+        id.find(L"::") != id.npos || std::ranges::count(id, L':') != 2) return false;
+    return std::ranges::all_of(id, [&](wchar_t c) { return c == L':' || characters.find(c) != characters.npos; });
+}
+
+GameScanResult scanSteam() {
     wchar_t path[32768]{};
     DWORD bytes = sizeof(path);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath",
-                     RRF_RT_REG_SZ, nullptr, path, &bytes) != ERROR_SUCCESS) return {};
+    const auto status = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath",
+                                    RRF_RT_REG_SZ, nullptr, path, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)
+        return {{}, L"Steam's installation could not be found."};
+    if (status != ERROR_SUCCESS)
+        return {{}, L"Steam's installation details could not be read.", true};
     const fs::path main(path);
+    if (!main.is_absolute()) return {{}, L"Steam's installation path is invalid.", true};
     std::vector<fs::path> libraries{main};
     const auto fields = vdfStrings(main / L"steamapps" / L"libraryfolders.vdf");
     for (size_t i = 0; i + 1 < fields.size() && libraries.size() < 64; ++i) {
@@ -299,10 +350,14 @@ std::vector<Game> scanSteam() {
             libraries.push_back(std::move(library));
     }
     std::vector<Game> games;
+    bool partial = false;
+    bool scanned = false;
     for (const auto& library : libraries) {
         std::error_code error;
         const auto steamApps = library / L"steamapps";
         fs::directory_iterator item(steamApps, error), end;
+        if (error) { partial = true; continue; }
+        scanned = true;
         for (; !error && item != end && games.size() < 1000; item.increment(error)) {
             const auto filename = item->path().filename().wstring();
             if (!filename.starts_with(L"appmanifest_") || !filename.ends_with(L".acf")) continue;
@@ -310,16 +365,57 @@ std::vector<Game> scanSteam() {
             const auto id = vdfValue(manifest, "appid");
             auto name = vdfValue(manifest, "name");
             const fs::path install(vdfValue(manifest, "installdir"));
-            if (steamId(id) && !name.empty() && !install.empty() && install == install.filename() &&
+            if (steamId(id) && id != steamCommonRedistributables && !name.empty() && !install.empty() && install == install.filename() &&
                 install != L"." && install != L".." && filename == L"appmanifest_" + id + L".acf" &&
                 fs::is_directory(steamApps / L"common" / install, error) &&
                 std::ranges::none_of(games, [&](const Game& g) { return g.target == id; }))
                 games.push_back({std::move(name), id, L"", 0, true});
-            error.clear();
+            if (error) { partial = true; error.clear(); }
         }
+        if (error) partial = true;
     }
     std::ranges::sort(games, {}, &Game::name);
-    return games;
+    if (!scanned) return {{}, L"No Steam library could be scanned.", true};
+    return {std::move(games), partial ? L"Some Steam library entries were inaccessible." : L"", partial};
+}
+
+GameScanResult scanInstalledGames() {
+    auto result = scanSteam();
+    result.diagnostic.clear();
+    const auto programData = knownFolder(FOLDERID_ProgramData);
+    bool partial = programData.empty();
+    auto epic = programData.empty() ? std::vector<Game>{} :
+        scanEpicManifests(programData / L"Epic" / L"EpicGamesLauncher" / L"Data" / L"Manifests", partial);
+    bool gogPartial = false;
+    auto gog = scanGogGames(gogPartial);
+    result.partial = result.partial || partial || gogPartial;
+    if (result.partial) result.diagnostic = L"Some launcher entries could not be read.";
+    mergeDiscoveredGames(result.games, std::move(epic));
+    mergeDiscoveredGames(result.games, std::move(gog));
+    std::ranges::sort(result.games, {}, &Game::name);
+    return result;
+}
+
+GameScanChanges mergeDiscoveredGames(std::vector<Game>& library, std::vector<Game> discovered) {
+    GameScanChanges changes;
+    for (auto& game : discovered) {
+        if (!validGame(game) || std::ranges::any_of(library, [&](const Game& row) { return sameGameTarget(game, row); })) continue;
+        const auto existing = std::ranges::find_if(library, [&](const Game& row) { return sameStoreGame(game, row); });
+        if (existing == library.end()) {
+            if (library.size() >= 1000) continue;
+            library.push_back(std::move(game));
+            ++changes.added;
+        } else {
+            std::error_code error;
+            const auto prior = fs::status(existing->target, error);
+            if (prior.type() == fs::file_type::not_found && fs::is_regular_file(game.target, error)) {
+                existing->target = std::move(game.target);
+                existing->restoreGraphicsOnExit = false;
+                ++changes.relocated;
+            }
+        }
+    }
+    return changes;
 }
 
 std::optional<Profile> readProfile(const fs::path& file) {
@@ -356,6 +452,15 @@ bool writeProfile(const fs::path& file, const Profile& profile) {
     for (const auto& [key, value] : profile.values) out << key << L' ' << value << L'\n';
     for (const auto& point : profile.curve) out << point.temperature << L' ' << point.speed << L'\n';
     return atomicWrite(file, out.str());
+}
+
+std::optional<SettingsBackup> readSettingsBackup(const fs::path& file) {
+    return parseSettingsBackup(readText(file));
+}
+
+bool writeSettingsBackup(const fs::path& file, const SettingsBackup& backup) {
+    const auto text = serializeSettingsBackup(backup);
+    return !text.empty() && atomicWrite(file, L"\uFEFF" + text);
 }
 
 bool writeMetrics(const fs::path& file, const std::deque<Metrics>& history) {

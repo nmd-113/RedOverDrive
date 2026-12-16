@@ -6,11 +6,13 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <variant>
 
@@ -19,6 +21,7 @@ namespace at {
 constexpr UINT workerMessage = WM_APP + 1;
 constexpr UINT monitorTimer = 1;
 constexpr UINT hardwareRefreshTimer = 2;
+constexpr UINT gameExitTimer = 3;
 enum class Page { home, gaming, performance, smart, settings };
 enum class Face { body, secondary, label, title, section, metric, brand };
 enum class Style { normal, list, accent, nav, selected, tab, activeTab, toggle, toggleOn, iconButton, includeValue, clearValue };
@@ -58,7 +61,7 @@ struct Canvas {
     const std::array<HFONT, 7>* fonts{};
 };
 
-using WorkerResult = std::variant<Snapshot, Metrics, Operation, std::vector<Game>>;
+using WorkerResult = std::variant<Snapshot, Metrics, Operation, GameScanResult>;
 
 class Worker {
 public:
@@ -68,6 +71,7 @@ public:
     ~Worker();
     void run(Task task, Callback callback);
     void dispatch();
+    void acknowledgeSettingsChange() { settingsChangeQueued_ = false; }
 private:
     void loop(bool disabled, const fs::path& data);
     HWND receiver_{};
@@ -76,6 +80,7 @@ private:
     std::deque<std::pair<Task, Callback>> jobs_;
     std::deque<std::pair<WorkerResult, Callback>> ready_;
     bool stop_{};
+    std::atomic_bool settingsChangeQueued_{};
     std::thread thread_;
 };
 
@@ -100,6 +105,12 @@ private:
         std::wstring target;
         bool steam{};
     };
+    struct GameGraphicsPlan {
+        Edits edits;
+        std::set<std::wstring> requiredParents;
+        std::wstring error;
+        bool inactive{};
+    };
     enum class DisplayEdit { none, settings, gamma };
     enum class DisplaySection { controls, resolutions };
     static constexpr std::wstring_view gameGraphicsPrefix = L"game-gfx/";
@@ -117,6 +128,7 @@ private:
     void layout(const Canvas* canvas);
     void sync(bool shell = true, bool scrollingList = false);
     void moveScroll(int value);
+    void jumpToSection(int y);
     void scroll(int value);
     void wheelScroll(int delta);
     void drawScrollFrame();
@@ -148,24 +160,41 @@ private:
     void refresh(bool reconnect = false, std::wstring gpu = {}, std::wstring display = {}, bool automatic = false);
     bool hardwareRefreshReady() const;
     void updateHardwareRefreshTimer();
+    void refreshAfterSettingsChange();
     void refreshAfterHardwareChange();
     void measure();
     void updateTimer();
     void accept(Snapshot snapshot, bool keepDraft = false);
-    void work(Worker::Task task, std::function<void(const Operation&)> onComplete = {}, DisplayEdit displayEdit = DisplayEdit::none);
+    void work(Worker::Task task, std::function<void(Operation&)> onComplete = {}, DisplayEdit displayEdit = DisplayEdit::none);
     void apply();
     void preset(int value);
+    void startAutoTuning(AutoTuningMode mode);
     std::vector<std::pair<std::wstring, std::map<std::wstring, std::wstring>>> graphicsProfiles() const;
     void stageProfile(const fs::path& file);
     void exportProfile();
+    void exportSettings(Group group);
+    void importSettings(Group group);
     void exportMetrics();
+    void toggleMetricsLog();
+    bool saveMetricsLog();
     void discard();
 
-    void discoverGames();
+    void discoverGames(bool allStores = false);
+    void resetShaderCache();
     void addGame();
     std::optional<size_t> findGame(const GameId& id) const;
     void showGameProfile(GameId id);
     void launchGame(const GameId& id);
+    std::wstring requestGameLaunch(const Game& game, bool& launched, HANDLE* process = nullptr);
+    static GameGraphicsPlan planGameGraphics(const Snapshot& snapshot, const GameGraphicsProfile& graphics,
+                                            const std::wstring& gpu);
+    static Operation applyGameGraphics(Driver& driver, const GameGraphicsProfile& graphics,
+                                       const std::wstring& gpu, const std::wstring& display,
+                                       std::vector<Edits>& applied);
+    static Operation restoreGameGraphics(Driver& driver, std::vector<Edits>& applied);
+    void restorePreviousGameGraphics();
+    void stopTrackingGameProcess();
+    void checkGameProcess();
     void saveGame(const GameId& id);
     void removeGame(const GameId& id);
     void stageGameGraphics(const GameId& id);
@@ -183,7 +212,11 @@ private:
     void openPath(const fs::path& path);
     void settingRow(const Canvas* canvas, const Field& field, int x, int y, int w,
                     const std::map<std::wstring, int>* profile);
-    int fieldRows(const Canvas* canvas, Group group, int y, int width, const std::map<std::wstring, int>* profile = nullptr);
+    int fieldRows(const Canvas* canvas, Group group, int y, int width);
+    int settingRows(const Canvas* canvas, std::span<const Field* const> fields, int y, int width,
+                    const std::map<std::wstring, int>* profile = nullptr);
+    int graphicsRows(const Canvas* canvas, int y, int width, const std::map<std::wstring, int>* profile = nullptr);
+    void quickProfilesButton(int x, int y, int width, bool fromHome);
     int title(const Canvas* c, std::wstring_view name, int width);
     int tabs(const Canvas* c, const std::vector<std::wstring>& labels, int y, int width);
     int home(const Canvas* c, int w);
@@ -199,6 +232,9 @@ private:
     void removeCustomResolution(const CustomResolution& mode);
     void applyDisplayGamma();
     void undoDisplayGamma();
+    void previewPixelFormat(int format);
+    void answerPixelFormatPreview(bool keep);
+    bool pixelFormatCanBeConfirmed() const;
     bool canApplyDisplayGamma() const;
     bool canUndoDisplayGamma() const;
     int metricCards(const Canvas* c, const std::vector<Metric>& keys, int x, int y, int w);
@@ -211,6 +247,7 @@ private:
     static std::wstring dependencyHint(const Field& field, const Field& parent);
     bool validEdits(Edits& edits, std::wstring& reason) const;
     const Device* device() const;
+    std::wstring gpuLabel(const Device& gpu, bool details = false) const;
     const Display* display() const;
     bool tuningPage() const { return page_ == Page::performance && tab_ == 1; }
     bool displayPage() const { return page_ == Page::settings && tab_ == 1; }
@@ -237,13 +274,21 @@ private:
     std::chrono::microseconds scrollInterval_{};
     bool shellLayout_{}, building_{}, settingText_{}, disabled_{}, busy_{}, samplePending_{}, searchingGames_{},
          scanned_{}, preferencesUnreadable_{}, libraryUnreadable_{}, metricsWarning_{}, lastMaximized_{};
-    bool hardwareRefreshPending_{}, hardwareRefreshArmed_{}, choosing_{};
+    bool hardwareRefreshPending_{}, settingsRefreshPending_{}, hardwareRefreshArmed_{}, choosing_{};
     std::optional<GameId> selectedGame_;
     struct GammaUndo {
-        std::wstring display, identity;
+        std::wstring display, identity, colorTarget;
         DisplayGamma original, applied;
     };
     std::optional<GammaUndo> gammaUndo_;
+    struct PixelFormatPreview {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::optional<bool> keep;
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    std::shared_ptr<PixelFormatPreview> pixelFormatPreview_;
+    std::chrono::steady_clock::time_point pixelFormatDeadline_{};
     Page page_{Page::home};
     int tab_{};
     DisplaySection displaySection_{DisplaySection::controls};
@@ -253,12 +298,17 @@ private:
     std::map<std::wstring, Control> controls_;
     std::map<std::wstring, std::wstring> draft_;
     Snapshot snapshot_;
+    std::wstring selectedGpuKey_;
     Metrics metrics_;
-    std::deque<Metrics> history_;
+    std::deque<Metrics> history_, recordedMetrics_;
+    std::wstring recordingGpu_;
+    bool trackingRequested_{};
     std::wstring notice_, gameSearch_;
     fs::path local_;
     Preferences prefs_;
     std::vector<Game> games_;
+    std::vector<Edits> gameGraphicsRestore_;
+    HANDLE trackedGameProcess_{};
 };
 
 int probe(const fs::path& file, bool disabled);
