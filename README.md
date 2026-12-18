@@ -50,7 +50,7 @@ Chill minimum and maximum are GPU-wide AMD driver settings, not a guarantee of e
 
 For a 40–60 FPS range that remains at 40 (or approximately 80 with 2x in-game frame generation), refresh Global Graphics to confirm both values, check FRTC, and compare the same scene with frame generation off and on. Where AMD Software is available, compare the identical global settings and check its game-specific profile.
 
-The optional live hardware checker accepts `chill-range` to exercise 40–60, 60–60, 40–120 and 100–120 FPS transitions with fresh driver reads, then restore and verify the original settings. Run it only on an idle, supported test system with Chill already enabled, in an isolated directory. It verifies configuration persistence, not in-game dynamic FPS.
+The optional live hardware checker accepts `chill-range` to exercise 40–60, 60–60, 40–120 and 100–120 FPS transitions with fresh driver reads. It backs up and restores the original Chill range on the same GPU, then verifies the remaining driver state separately. Run it only on an idle, supported test system with Chill already enabled, in an isolated directory. It verifies configuration persistence; dynamic in-game FPS needs a separate gameplay comparison.
 
 ### Reset the shader cache
 

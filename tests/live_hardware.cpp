@@ -1,6 +1,7 @@
 #include "../src/driver.h"
 #include "../src/auto_tuning.h"
 #include "../src/storage.h"
+#include "chill_range.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -162,34 +163,50 @@ int exerciseChillRange(Driver& driver, const Snapshot& before, const fs::path& d
     auto current = before;
     bool verified = true;
     for (const auto& [minimum, maximum] : ranges) {
-        const auto* active = findField(current, L"chill");
-        const auto* minField = findField(current, L"chill-min");
-        const auto* maxField = findField(current, L"chill-max");
-        if (current.gpu != before.gpu || !active || active->value != 1 || !minField ||
-            !maxField || !minField->value || !maxField->value) {
+        const auto changes = hardware_test::chillRangeChanges(current, before.gpu, minimum, maximum);
+        if (!changes) {
             verified = false;
             break;
         }
         auto edits = begin(current);
-        if (minField->value != minimum) edits.fields.push_back({L"chill-min", *minField->value, minimum});
-        if (maxField->value != maximum) edits.fields.push_back({L"chill-max", *maxField->value, maximum});
-        std::wcout << L"Requested Chill range: " << minimum << L"–" << maximum << L" FPS\n";
+        edits.fields = *changes;
+        std::wcout << L"Requested Chill range: " << minimum << L"-" << maximum << L" FPS\n";
         if (!edits.fields.empty()) {
             const auto result = driver.apply(edits);
             std::wcout << L"Apply: " << result.message << L"\n";
             verified &= result.applied;
         }
         current = driver.refresh(before.gpu, before.display);
-        active = findField(current, L"chill");
-        minField = findField(current, L"chill-min");
-        maxField = findField(current, L"chill-max");
+        const auto* active = findField(current, L"chill");
+        const auto* minField = findField(current, L"chill-min");
+        const auto* maxField = findField(current, L"chill-max");
         std::wcout << L"Read-back: " << (minField ? minField->value.value_or(-1) : -1)
-                   << L"–" << (maxField ? maxField->value.value_or(-1) : -1) << L" FPS\n";
+                   << L"-" << (maxField ? maxField->value.value_or(-1) : -1) << L" FPS\n";
         verified &= current.gpu == before.gpu && active && active->value == 1 &&
             minField && minField->value == minimum && maxField && maxField->value == maximum;
         if (!verified) break;
     }
-    const bool restored = restore(driver, before, current, false);
+    // Restore only the settings written by this test, even if an unrelated field became unavailable.
+    // Recheck the original adapter and range on each attempt and never reset tuning modes.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        current = driver.refresh(before.gpu, before.display);
+        if (current.gpu != before.gpu) break;
+        const auto changes = hardware_test::chillRangeChanges(current, before.gpu, *low->value, *high->value);
+        if (changes && changes->empty()) break;
+        if (changes) {
+            auto edits = begin(current);
+            edits.fields = *changes;
+            const auto result = driver.apply(edits);
+            std::wcout << L"Inverse: " << result.message << L"\n";
+        }
+        Sleep(200);
+    }
+    current = driver.refresh(before.gpu, before.display);
+    const auto finalChanges = hardware_test::chillRangeChanges(current, before.gpu, *low->value, *high->value);
+    const bool rangeRestored = finalChanges && finalChanges->empty();
+    const bool restored = rangeRestored && sameMode(before, current) && sameValues(before, current);
+    std::wcout << (rangeRestored ? L"Original Chill range restored and verified.\n" :
+        L"ORIGINAL CHILL RANGE COULD NOT BE VERIFIED.\n");
     std::wcout << (verified ? L"All requested Chill ranges verified. " : L"Chill range verification failed. ")
                << (restored ? L"Original driver settings verified.\n" : L"RESTORE COULD NOT BE VERIFIED.\n");
     return !restored ? 4 : !verified ? 5 : 0;
