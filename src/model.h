@@ -234,6 +234,25 @@ struct Snapshot {
     ShaderCacheState shaderCache;
 };
 
+// ADLX reports GPU-wide settings, not the effective limiter inside a running game.
+inline std::wstring chillFrameLimitWarning(const Snapshot& snapshot) {
+    const auto value = [&](std::wstring_view key) -> std::optional<int> {
+        const auto field = std::ranges::find(snapshot.fields, key, &Field::key);
+        return field == snapshot.fields.end() ? std::nullopt : field->value;
+    };
+    if (value(L"chill") != 1 || value(L"frame-limit") != 1) return {};
+    const auto cap = value(L"frame-limit-fps");
+    const auto low = value(L"chill-min");
+    const auto high = value(L"chill-max");
+    if (!cap || !low || !high)
+        return L"Chill and FRTC are active; their combined limits could not be verified.";
+    if (*cap <= *low && *low < *high)
+        return L"FRTC (" + std::to_wstring(*cap) + L" FPS) may hold Chill at or below its minimum.";
+    if (*cap < *high)
+        return L"FRTC (" + std::to_wstring(*cap) + L" FPS) may prevent Chill reaching its maximum.";
+    return {};
+}
+
 constexpr bool tuning(Group group) {
     return group == Group::core || group == Group::memory || group == Group::fan || group == Group::power;
 }

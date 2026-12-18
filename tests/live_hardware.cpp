@@ -1,6 +1,7 @@
 #include "../src/driver.h"
 #include "../src/auto_tuning.h"
 #include "../src/storage.h"
+#include "chill_range.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -133,6 +134,82 @@ bool restore(Driver& driver, const Snapshot& before, const Snapshot& after, bool
         }
     }
     return sameMode(before, restored) && sameValues(before, restored);
+}
+
+int exerciseChillRange(Driver& driver, const Snapshot& before, const fs::path& directory) {
+    const auto* chill = findField(before, L"chill");
+    const auto* low = findField(before, L"chill-min");
+    const auto* high = findField(before, L"chill-max");
+    constexpr std::pair<int, int> ranges[]{{40, 60}, {60, 60}, {40, 120}, {100, 120}, {40, 60}};
+    if (!chill || chill->value != 1 || !low || !high || !low->value || !high->value ||
+        low->readOnly || high->readOnly || *low->value > *high->value ||
+        !low->accepts(*low->value) || !high->accepts(*high->value) ||
+        std::ranges::any_of(ranges, [&](const auto& range) {
+            return !low->accepts(range.first) || !high->accepts(range.second);
+        })) {
+        std::wcout << L"SKIP: enable Chill and establish a readable, supported range first.\n";
+        return 3;
+    }
+    {
+        std::wofstream backup(directory / L"chill-range-original.txt");
+        backup << L"GPU: " << before.gpu << L"\nChill: 1\nMinimum: " << *low->value
+               << L"\nMaximum: " << *high->value << L"\n";
+        backup.close();
+        if (!backup) {
+            std::wcout << L"SKIP: could not back up original Chill range.\n";
+            return 3;
+        }
+    }
+    auto current = before;
+    bool verified = true;
+    for (const auto& [minimum, maximum] : ranges) {
+        const auto changes = hardware_test::chillRangeChanges(current, before.gpu, minimum, maximum);
+        if (!changes) {
+            verified = false;
+            break;
+        }
+        auto edits = begin(current);
+        edits.fields = *changes;
+        std::wcout << L"Requested Chill range: " << minimum << L"-" << maximum << L" FPS\n";
+        if (!edits.fields.empty()) {
+            const auto result = driver.apply(edits);
+            std::wcout << L"Apply: " << result.message << L"\n";
+            verified &= result.applied;
+        }
+        current = driver.refresh(before.gpu, before.display);
+        const auto* active = findField(current, L"chill");
+        const auto* minField = findField(current, L"chill-min");
+        const auto* maxField = findField(current, L"chill-max");
+        std::wcout << L"Read-back: " << (minField ? minField->value.value_or(-1) : -1)
+                   << L"-" << (maxField ? maxField->value.value_or(-1) : -1) << L" FPS\n";
+        verified &= current.gpu == before.gpu && active && active->value == 1 &&
+            minField && minField->value == minimum && maxField && maxField->value == maximum;
+        if (!verified) break;
+    }
+    // Restore only the settings written by this test, even if an unrelated field became unavailable.
+    // Recheck the original adapter and range on each attempt and never reset tuning modes.
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        current = driver.refresh(before.gpu, before.display);
+        if (current.gpu != before.gpu) break;
+        const auto changes = hardware_test::chillRangeChanges(current, before.gpu, *low->value, *high->value);
+        if (changes && changes->empty()) break;
+        if (changes) {
+            auto edits = begin(current);
+            edits.fields = *changes;
+            const auto result = driver.apply(edits);
+            std::wcout << L"Inverse: " << result.message << L"\n";
+        }
+        Sleep(200);
+    }
+    current = driver.refresh(before.gpu, before.display);
+    const auto finalChanges = hardware_test::chillRangeChanges(current, before.gpu, *low->value, *high->value);
+    const bool rangeRestored = finalChanges && finalChanges->empty();
+    const bool restored = rangeRestored && sameMode(before, current) && sameValues(before, current);
+    std::wcout << (rangeRestored ? L"Original Chill range restored and verified.\n" :
+        L"ORIGINAL CHILL RANGE COULD NOT BE VERIFIED.\n");
+    std::wcout << (verified ? L"All requested Chill ranges verified. " : L"Chill range verification failed. ")
+               << (restored ? L"Original driver settings verified.\n" : L"RESTORE COULD NOT BE VERIFIED.\n");
+    return !restored ? 4 : !verified ? 5 : 0;
 }
 
 int exerciseAutoUndervolt(Driver& driver, const Snapshot& before) {
@@ -314,7 +391,7 @@ int wmain(int argc, wchar_t** argv) {
     std::error_code error;
     constexpr std::wstring_view actions[]{L"read", L"watch-settings", L"core-min", L"core-max", L"core-voltage",
         L"memory-max", L"fan-curve", L"fan-zero", L"power-limit", L"freesync", L"preset-quiet", L"preset-balanced",
-        L"custom-resolution", L"display-gamma", L"display-gamma-mixed-hdr", L"pixel-format", L"memory-timing", L"chill", L"boost", L"sharpening",
+        L"custom-resolution", L"display-gamma", L"display-gamma-mixed-hdr", L"pixel-format", L"memory-timing", L"chill", L"chill-range", L"boost", L"sharpening",
         L"auto-undervolt"};
     if (argc != 3 || !at::fs::is_directory(argv[1], error) || std::ranges::find(actions, argv[2]) == std::end(actions)) {
         std::wcerr << L"Usage: RedOverDriveHardwareChecks <isolated-directory> <";
@@ -392,6 +469,7 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
     if (operation == L"auto-undervolt") return exerciseAutoUndervolt(driver, before);
+    if (operation == L"chill-range") return exerciseChillRange(driver, before, fs::path(argv[1]));
     auto edits = begin(before);
     const int preset = operation == L"preset-quiet" ? 1 : operation == L"preset-balanced" ? 2 : -1;
     const bool presetTest = preset >= 0;

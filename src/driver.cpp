@@ -1878,6 +1878,10 @@ Operation Driver::Impl::apply(const Edits& edits) {
     if (result.applied && checkRsr && !updated.rsr.enabled && updated.rsr.supported != false &&
         updated.rsr.discoveryResult != ADLX_NOT_SUPPORTED && updated.rsr.supportResult != ADLX_NOT_SUPPORTED)
         result.message += L" Radeon Super Resolution status was unavailable.";
+    if (result.applied && graphicsChanged) {
+        const auto warning = chillFrameLimitWarning(updated);
+        if (!warning.empty()) result.message += L" " + warning;
+    }
     if (!pending.empty()) {
         if (result.applied) {
             if (!MoveFileExW(pending.c_str(), recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))

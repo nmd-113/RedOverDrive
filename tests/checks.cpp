@@ -4,6 +4,7 @@
 #include "../src/display_color.h"
 #include "../src/settings_backup.h"
 #include "../src/transaction.h"
+#include "chill_range.h"
 
 #include <windows.h>
 
@@ -23,6 +24,67 @@ bool writeText(const at::fs::path& target, std::wstring_view text) {
     std::ofstream out(target, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(text.data()), static_cast<std::streamsize>(text.size() * sizeof(wchar_t)));
     return out.good();
+}
+
+bool chillFrameLimitChecks() {
+    using namespace at;
+    Snapshot state;
+    state.fields = {
+        {L"chill", L"", L"", Group::graphics, {0, 1, 1}, 1},
+        {L"chill-min", L"", L"", Group::graphics, {30, 300, 1}, 40},
+        {L"chill-max", L"", L"", Group::graphics, {30, 300, 1}, 60},
+        {L"frame-limit", L"", L"", Group::graphics, {0, 1, 1}, 1},
+        {L"frame-limit-fps", L"", L"", Group::graphics, {30, 300, 1}, 40}
+    };
+    bool passed = check(chillFrameLimitWarning(state).find(L"minimum") != std::wstring::npos,
+        "FRTC at Chill minimum was not diagnosed");
+    state.fields[4].value = 50;
+    passed &= check(chillFrameLimitWarning(state).find(L"maximum") != std::wstring::npos,
+        "FRTC below Chill maximum was not diagnosed");
+    state.fields[4].value = 60;
+    passed &= check(chillFrameLimitWarning(state).empty(), "FRTC at Chill maximum produced a false warning");
+    state.fields[4].value.reset();
+    passed &= check(!chillFrameLimitWarning(state).empty(), "Unreadable active FRTC was not diagnosed");
+    state.fields[3].value = 0;
+    passed &= check(chillFrameLimitWarning(state).empty(), "Disabled FRTC produced a false warning");
+    state.fields[3].value = 1;
+    state.fields[0].value = 0;
+    passed &= check(chillFrameLimitWarning(state).empty(), "Disabled Chill produced a false warning");
+    return passed;
+}
+
+bool chillRangeRestoreChecks() {
+    using namespace at;
+    using at::hardware_test::chillRangeChanges;
+    Snapshot current;
+    current.gpu = L"adapter-a";
+    current.fields = {
+        {L"chill", L"", L"", Group::graphics, {0, 1, 1}, 1},
+        {L"chill-min", L"", L"", Group::graphics, {30, 300, 1}, 100},
+        {L"chill-max", L"", L"", Group::graphics, {30, 300, 1}, 120},
+        {L"frame-limit", L"", L"", Group::graphics, {0, 1, 1}, std::nullopt},
+        {L"core-voltage", L"", L"", Group::core, {900, 1200, 1}, 1100, false, true}
+    };
+    const auto changes = chillRangeChanges(current, L"adapter-a", 47, 59);
+    bool passed = check(changes && changes->size() == 2 && (*changes)[0].key == L"chill-min" &&
+        (*changes)[0].expected == 100 && (*changes)[0].value == 47 && (*changes)[1].key == L"chill-max" &&
+        (*changes)[1].expected == 120 && (*changes)[1].value == 59,
+        "Unrelated unreadable or read-only fields prevented restoring Chill");
+    passed &= check(!chillRangeChanges(current, L"adapter-b", 47, 59), "Chill restore targeted a different GPU");
+    passed &= check(!chillRangeChanges(current, L"adapter-a", 60, 40), "Chill restore accepted an inverted range");
+    current.fields[1].value = 47;
+    current.fields[2].value = 59;
+    const auto unchanged = chillRangeChanges(current, L"adapter-a", 47, 59);
+    passed &= check(unchanged && unchanged->empty(), "Already restored Chill generated a write");
+    current.fields[1].value.reset();
+    passed &= check(!chillRangeChanges(current, L"adapter-a", 47, 59), "Unreadable Chill minimum permitted an unsafe write");
+    current.fields[1].value = 40;
+    current.fields[1].readOnly = true;
+    passed &= check(!chillRangeChanges(current, L"adapter-a", 47, 59), "Read-only Chill minimum permitted an unsafe write");
+    current.fields[1].readOnly = false;
+    current.fields[0].value = 0;
+    passed &= check(!chillRangeChanges(current, L"adapter-a", 47, 59), "Inactive Chill permitted an unsafe restore");
+    return passed;
 }
 
 bool autoTuningChecks() {
@@ -559,9 +621,10 @@ int main() {
     const bool displayColor = displayColorChecks();
     const bool launchers = launcherChecks(scratch);
     const bool autoTuning = autoTuningChecks();
+    const bool chill = chillFrameLimitChecks() && chillRangeRestoreChecks();
     for (const auto* name : {L"sample.atprofile", L"sample.atprofile.pending-1.atprofile", L"prefs", L"games",
                            L"metrics.csv", L"display.atsettings"})
         at::fs::remove(scratch / name);
     at::fs::remove(scratch);
-    return profiles && transactions && backups && displayColor && launchers && autoTuning ? 0 : 1;
+    return profiles && transactions && backups && displayColor && launchers && autoTuning && chill ? 0 : 1;
 }
