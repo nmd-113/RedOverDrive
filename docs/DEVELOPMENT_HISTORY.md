@@ -2,6 +2,14 @@
 
 These notes record internal builds before and after the initial RedOverDrive 0.1 release. Version numbers in the validation sections identify the builds used for testing.
 
+## Changes leading to 0.4
+
+Game Profiles group dependent values under their controlling feature. Enabling or including an active feature saves its readable options with it. Removing the feature clears the group. The launch tests verify that dependent values are applied before the game starts, including an Off toggle that the driver hides while its parent mode is inactive. Restoration verifies the dependents before resetting their parent and supports retrying a partially completed restore.
+
+Layout checks covered local, Steam, and Epic profiles at simulated 150% and 200% scaling. They verified that the profile controls align and can be fully revealed through scrolling. The preset actions remain visible on opening the tested short window at 200%, with both saved and empty presets. The RX 7800 XT startup check used read-only driver access.
+
+The Chill diagnostics change adds a warning when Frame Rate Target Control may cap Chill. The hardware checker tests the configured range with fresh reads and restores the original values on the same GPU. [Pull request #2](https://github.com/nmd-113/RedOverDrive/pull/2)
+
 ## Changes leading to 0.3
 
 ### Automatic graphics restoration for Steam and Epic

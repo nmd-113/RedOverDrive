@@ -1131,21 +1131,25 @@ void App::slider(const Field& field, const std::wstring& key, const std::wstring
     // The native thumb rectangle also drives custom painting and pointer hit testing.
     SendMessageW(track, TBM_SETPOS, TRUE, static_cast<LPARAM>((position - range.minimum) / range.step));
     EnableWindow(track, !busy_ && enabled);
-    controls_.at(sliderKey).action = [this, key, track, range, original, current = *field.value, name = field.name] {
+    controls_.at(sliderKey).action = [this, key, track, range, original, field] {
         if (busy_ || !IsWindowEnabled(track)) return;
         const auto pos = SendMessageW(track, TBM_GETPOS, 0, 0);
         const auto next = range.minimum + static_cast<std::int64_t>(pos) * range.step;
         const bool preset = key.starts_with(gameGraphicsPrefix);
-        if (preset && next == current && input(key).empty()) return;
-        const auto text = std::to_wstring(next);
+        if (preset && next == *field.value && input(key).empty()) return;
+        auto text = std::to_wstring(next);
         InvalidateRect(track, nullptr, FALSE);
-        if (original && next == *original) draft_.erase(key); else draft_[key] = text;
+        if (preset) {
+            text = stageGameValue(field, original ? std::to_wstring(*original) : L"", std::move(text));
+        } else if (original && next == *original) draft_.erase(key);
+        else draft_[key] = text;
         if (const auto found = controls_.find(key); found != controls_.end()) {
             settingText_ = true;
-            SetWindowTextW(found->second.hwnd, text.c_str());
+            const auto visible = preset && text.empty() && GetFocus() == found->second.hwnd ? std::to_wstring(next) : text;
+            SetWindowTextW(found->second.hwnd, visible.c_str());
             settingText_ = false;
         }
-        if (preset) updateGameValueButton(key, name, true);
+        if (preset) updateGameValueButton(key, field.name, !text.empty());
         InvalidateRect(viewport_, nullptr, FALSE);
         updateEditBar();
         updateHardwareRefreshTimer();
@@ -1190,6 +1194,14 @@ LRESULT App::drawTrackbar(NMHDR& header) {
 
 void App::choose(HWND anchor, const std::vector<std::wstring>& items, int current, std::function<void(size_t)> change) {
     if (choosing_ || items.empty()) return;
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+    // Let the simulated driver fixture select a value without competing for the user's mouse or keyboard.
+    const auto testSelection = reinterpret_cast<UINT_PTR>(RemovePropW(anchor, L"RedOverDrive.Test.MenuChoice"));
+    if (testSelection) {
+        if (testSelection <= items.size()) change(testSelection - 1);
+        return;
+    }
+#endif
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     HBRUSH background = CreateSolidBrush(Color::panel);
@@ -1344,6 +1356,7 @@ void App::updateGameValueButton(const std::wstring& key, std::wstring_view field
     button->second.style = style;
     if (tooltip_ && IsWindowVisible(tooltip_)) SendMessageW(tooltip_, TTM_POP, 0, 0);
     SetWindowTextW(button->second.hwnd, gameValueActionLabel(field, included).c_str());
+    InvalidateRect(button->second.hwnd, nullptr, FALSE);
 }
 
 void App::command(HWND sender, int code) {
@@ -1355,25 +1368,56 @@ void App::command(HWND sender, int code) {
     } else if (code == EN_CHANGE && !settingText_ && !building_ && found->first == L"game-search") {
         gameSearch_ = windowText(sender);
         sync(false);
+    } else if (code == EN_KILLFOCUS && !settingText_ && !building_ &&
+               (found->first.starts_with(gameGraphicsPrefix) || found->first == L"display-gamma") &&
+               found->second.originalText && !draft_.contains(found->first) &&
+               (found->second.originalText->empty() || windowText(sender).empty())) {
+        // Keep typing uninterrupted. Restore the inherited cue or included value when editing finishes.
+        settingText_ = true;
+        SetWindowTextW(sender, found->second.originalText->c_str());
+        settingText_ = false;
     } else if (code == EN_CHANGE && !settingText_ && !busy_ && !building_ &&
                (found->first.starts_with(L"value/") || found->first.starts_with(L"fan/") ||
                 found->first.starts_with(L"game-edit/") || found->first.starts_with(gameGraphicsPrefix) ||
                 found->first.starts_with(L"display-mode/") || found->first == L"display-gamma")) {
         const auto typed = windowText(sender);
-        if (found->second.originalText == typed) draft_.erase(found->first);
-        else draft_[found->first] = typed;
         const bool preset = found->first.starts_with(gameGraphicsPrefix);
+        if (!preset) {
+            if (found->second.originalText == typed) draft_.erase(found->first);
+            else draft_[found->first] = typed;
+        }
+        if (found->first.starts_with(L"fan/") && found->second.originalText) {
+            wchar_t* end{};
+            errno = 0;
+            const long value = wcstol(typed.c_str(), &end, 10);
+            if (!errno && end != typed.c_str() && !*end && std::to_wstring(value) == *found->second.originalText)
+                draft_.erase(found->first);
+        }
+        if (found->first == L"display-gamma" && snapshot_.displayGamma &&
+            snapshot_.displayGamma->mode == DisplayGamma::Mode::coefficient) {
+            wchar_t* end{};
+            const double value = wcstod(typed.c_str(), &end);
+            if (end != typed.c_str() && !*end && std::isfinite(value) && value >= 1.6 && value <= 2.8 &&
+                std::abs(value * 1000 - snapshot_.displayGamma->coefficients.back()) < 0.00001)
+                draft_.erase(found->first);
+        }
         if (preset || found->first.starts_with(L"value/")) {
             const auto fieldKey = found->first.substr(preset ? gameGraphicsPrefix.size() : 6);
             const auto field = std::ranges::find(snapshot_.fields, fieldKey, &Field::key);
             const auto track = controls_.find(L"slider/" + fieldKey);
             if (field != snapshot_.fields.end()) {
-                if (preset) updateGameValueButton(found->first, field->name, !typed.empty());
                 wchar_t* end{};
                 errno = 0;
                 const int parsed = wcstol(typed.c_str(), &end, 10);
-                const auto value = preset && typed.empty() ? field->value :
+                auto value = preset && typed.empty() ? field->value :
                     !errno && end != typed.c_str() && !*end ? std::optional(parsed) : std::nullopt;
+                if (preset && field->value) {
+                    const auto next = !typed.empty() && value && field->accepts(*value) ? std::to_wstring(*value) : typed;
+                    const auto staged = stageGameValue(*field, found->second.originalText.value_or(L""), next);
+                    updateGameValueButton(found->first, field->name, !staged.empty());
+                    if (typed.empty() && !staged.empty() && !field->dependency.parent.empty())
+                        value = std::stoi(staged);
+                }
                 if (value && field->range.accepts(*value)) {
                     if (track != controls_.end()) {
                         SendMessageW(track->second.hwnd, TBM_SETPOS, TRUE,
@@ -1449,10 +1493,10 @@ const Display* App::display() const {
 }
 
 bool App::leaveDraft() {
-    if (draft_.empty()) return true;
-    if (MessageBoxW(hwnd_, L"Discard the edits on this page?", appName, MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+    if (!draft_.empty() &&
+        MessageBoxW(hwnd_, L"Discard the edits on this page?", appName, MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
         return false;
-    draft_.clear();
+    clearDraft();
     return true;
 }
 
@@ -1543,7 +1587,7 @@ void App::accept(Snapshot snapshot, bool keepDraft) {
         notify(L"Session log stopped because the GPU changed. Open Metrics to save it.");
     }
     snapshot_ = std::move(snapshot);
-    if (!keepDraft) draft_.clear();
+    if (!keepDraft) clearDraft();
     busy_ = false;
     sync();
     updateTimer();
@@ -1655,7 +1699,7 @@ void App::work(Worker::Task task, std::function<void(Operation&)> onComplete, Di
 }
 
 void App::discard() {
-    draft_.clear();
+    clearDraft();
     notify(L"Pending edits discarded.");
     sync(false);
 }
@@ -1877,7 +1921,7 @@ void App::preset(int value) {
         : L"Apply this AMD tuning preset to the selected GPU? It may replace manual tuning values.";
     if (!draft_.empty()) prompt += L" This also discards pending edits.";
     if (MessageBoxW(hwnd_, prompt.c_str(), L"Change GPU tuning mode", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
-    draft_.clear();
+    clearDraft();
     work([value, expected](Driver& driver) -> WorkerResult { return driver.setPreset(expected, value); });
 }
 
@@ -1891,7 +1935,7 @@ void App::startAutoTuning(AutoTuningMode mode) {
     if (!draft_.empty()) prompt += L" This also discards pending edits.";
     if (MessageBoxW(hwnd_, prompt.c_str(), L"Start Auto Tuning", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
         return;
-    draft_.clear();
+    clearDraft();
     work([mode, expected](Driver& driver) -> WorkerResult { return driver.startAutoTuning(expected, mode); });
     notify(L"Waiting for AMD Auto Tuning to finish…");
 }

@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Application, [Parameter(Mandatory)][string]$Output,
       [string]$Scenario = '*', [switch]$PixelTests, [switch]$SettingsEvents, [switch]$MultiGpuTests,
-      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests)
+      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests, [switch]$ProfileEditTests)
 $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force (Join-Path $Output ([guid]::NewGuid().ToString('N')))).FullName
 Add-Type -TypeDefinition @'
@@ -14,31 +14,54 @@ public static class UiCheck {
     [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)] static extern IntPtr GetText(IntPtr window, uint message, IntPtr length, StringBuilder result);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)] public static extern IntPtr SetText(IntPtr window, uint message, IntPtr wparam, string text);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetProp(IntPtr window, string name, IntPtr value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr RemoveProp(IntPtr window, string name);
     [DllImport("user32.dll",CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
-    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,IntPtr extra);
-    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     public static IntPtr Button(IntPtr parent, string caption) { return Button(parent, caption, false); }
     public static IntPtr Button(IntPtr parent, string caption, bool includeDisabled) {
+        return Control(parent, "Button", caption, includeDisabled);
+    }
+    public static IntPtr Control(IntPtr parent, string cls, string caption, bool includeDisabled) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(parent, (window, _) => {
             if (!IsWindowVisible(window) || (!includeDisabled && !IsWindowEnabled(window))) return true;
             var name = new StringBuilder(32);
             GetClassName(window, name, name.Capacity);
-            if (name.ToString() != "Button") return true;
+            if (name.ToString() != cls) return true;
             var text = new StringBuilder(256);
             GetText(window, 0xD, (IntPtr)text.Capacity, text);
             if (text.ToString() != caption) return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static IntPtr RowControl(IntPtr parent, IntPtr anchor, string cls, string caption) {
+        Rect row;
+        if (!GetWindowRect(anchor, out row)) return IntPtr.Zero;
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(parent, (window, _) => {
+            if (!IsWindowVisible(window) || !IsWindowEnabled(window)) return true;
+            var name = new StringBuilder(32);
+            GetClassName(window, name, name.Capacity);
+            if (name.ToString() != cls) return true;
+            Rect bounds;
+            if (!GetWindowRect(window, out bounds) || Math.Abs((bounds.Top + bounds.Bottom) - (row.Top + row.Bottom)) > row.Bottom - row.Top)
+                return true;
+            if (!String.IsNullOrEmpty(caption)) {
+                var text = new StringBuilder(256);
+                GetText(window, 0xD, (IntPtr)text.Capacity, text);
+                if (text.ToString() != caption) return true;
+            }
             found = window;
             return false;
         }, IntPtr.Zero);
@@ -178,41 +201,18 @@ if ($ShaderCacheTests) {
 }
 
 function ChooseMenuItem([string]$caption, [int]$index, [int]$count) {
+    if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
+        throw 'Fixture menu selection requires the simulated-driver executable'
+    }
+    if ($index -lt 0 -or $index -ge $count) { throw "Invalid fixture menu index for $caption" }
     $button = WaitForButton $caption
-    $cursor = New-Object UiCheck+Point
-    $null = [UiCheck]::GetCursorPos([ref]$cursor)
-    try {
-        $null = [UiCheck]::SetForegroundWindow($main)
-        $null = [UiCheck]::PostMessage($button, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            $popup = [UiCheck]::FindWindow('#32768', $null)
-            [uint32]$owner = 0
-            if ($popup -ne [IntPtr]::Zero) {
-                $null = [UiCheck]::GetWindowThreadProcessId($popup, [ref]$owner)
-                if ($owner -eq $p.Id) { break }
-            }
-            Start-Sleep -Milliseconds 50
-        } while ($wait.ElapsedMilliseconds -lt 4000)
-        if ($owner -ne $p.Id) { throw "Fixture menu for $caption did not open" }
-        $bounds = New-Object UiCheck+Rect
-        if (![UiCheck]::GetWindowRect($popup, [ref]$bounds)) { throw 'Fixture menu has no bounds' }
-        $choice = New-Object UiCheck+Point
-        $choice.X = ($bounds.Left + $bounds.Right) / 2
-        $choice.Y = $bounds.Top + ($bounds.Bottom - $bounds.Top) * ($index + 0.5) / $count
-        if ([UiCheck]::WindowFromPoint($choice) -ne $popup) { throw 'Fixture menu item is obscured' }
-        $null = [UiCheck]::SetCursorPos($choice.X, $choice.Y)
-        Start-Sleep -Milliseconds 75
-        if ([UiCheck]::WindowFromPoint($choice) -ne $popup) { throw 'Fixture menu closed before the click' }
-        [UiCheck]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
-        Start-Sleep -Milliseconds 30
-        [UiCheck]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
-        $wait.Restart()
-        while ([UiCheck]::WindowFromPoint($choice) -eq $popup -and $wait.ElapsedMilliseconds -lt 1000) {
-            Start-Sleep -Milliseconds 30
-        }
-    } finally {
-        $null = [UiCheck]::SetCursorPos($cursor.X, $cursor.Y)
+    $property = 'RedOverDrive.Test.MenuChoice'
+    if (![UiCheck]::SetProp($button, $property, [IntPtr]($index + 1))) {
+        throw "Could not prepare the fixture selection for $caption"
+    }
+    $null = [UiCheck]::SendMessage($button, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
+    if ([UiCheck]::RemoveProp($button, $property) -ne [IntPtr]::Zero) {
+        throw "The fixture did not consume the selection for $caption"
     }
 }
 $fixture = Join-Path $root 'TestGame.exe'
@@ -230,6 +230,356 @@ public static class TestGame {
 '@
 }
 function Quote-Field([string]$text) { '"' + $text.Replace('\','\\').Replace('"','\"') + '"' }
+if ($ProfileEditTests) {
+    if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
+        throw 'Game profile editor tests require the simulated-driver executable'
+    }
+    $folder = Join-Path $root 'profile-edits'
+    $data = (New-Item -ItemType Directory -Force (Join-Path $folder 'Data')).FullName
+    $app = Join-Path $folder 'RedOverDrive.exe'
+    $game = Join-Path $folder 'TestGame.exe'
+    Copy-Item -LiteralPath $Application -Destination $app
+    Copy-Item -LiteralPath $fixture -Destination $game
+    New-Item -ItemType File -Path (Join-Path $data 'profile-editor-fixture') | Out-Null
+    [IO.File]::WriteAllLines((Join-Path $data 'preferences.atdata'), @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
+    $library = Join-Path $data 'games.atdata'
+    $entry = '0 0 "Test game" ' + (Quote-Field $game) + ' "" "" 1 "fixture-model" "Fixture GPU" 2 boost 1 boost-resolution 55'
+    [IO.File]::WriteAllLines($library, @('AT-GAMES-3','1',$entry), [Text.Encoding]::Unicode)
+
+    function AssertProfileValue([string]$field, [bool]$included, [bool]$dirty, [bool]$enabled = $true) {
+        $caption = if ($included) { "Clear $field from preset" } else { "Include $field in preset" }
+        $action = if ($enabled) { WaitForButton $caption } else { [UiCheck]::Button($main, $caption, $true) }
+        if ($action -eq [IntPtr]::Zero -or [UiCheck]::IsWindowEnabled($action) -ne $enabled) {
+            throw "Unexpected availability for $caption (enabled=$enabled)"
+        }
+        $save = [UiCheck]::Button($main, 'Save Profile', $true)
+        if ($save -eq [IntPtr]::Zero -or [UiCheck]::IsWindowEnabled($save) -ne $dirty) {
+            throw "Unexpected draft state for $field (included=$included, dirty=$dirty)"
+        }
+        return $action
+    }
+    function AssertNoPresetAction([string]$field) {
+        if ([UiCheck]::Button($main, "Include $field in preset", $true) -ne [IntPtr]::Zero -or
+            [UiCheck]::Button($main, "Clear $field from preset", $true) -ne [IntPtr]::Zero) {
+            throw "$field had its own preset action"
+        }
+    }
+    function AssertRelatedControl([string]$field, [bool]$enabled, [string]$cls = 'msctls_trackbar32', [string]$caption = $field) {
+        AssertNoPresetAction $field
+        $control = [UiCheck]::Control($main, $cls, $caption, $true)
+        if ($control -eq [IntPtr]::Zero -or [UiCheck]::IsWindowEnabled($control) -ne $enabled) {
+            throw "Unexpected availability for $field (enabled=$enabled)"
+        }
+        return $control
+    }
+    function ClickRowStep([string]$value, [string]$caption) {
+        $anchor = [UiCheck]::Control($main, 'Edit', $value, $false)
+        $step = [UiCheck]::RowControl($main, $anchor, 'Button', $caption)
+        if ($step -eq [IntPtr]::Zero) { throw "Missing numeric step button for value $value" }
+        $null = [UiCheck]::SendMessage($step, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    function AssertDraftState([bool]$dirty, [string]$context, [string]$submit = 'Apply') {
+        foreach ($caption in @('Discard', $submit)) {
+            $control = [UiCheck]::Button($main, $caption, $true)
+            if ($control -eq [IntPtr]::Zero -or [UiCheck]::IsWindowEnabled($control) -ne $dirty) {
+                throw "Unexpected $caption state for $context (dirty=$dirty)"
+            }
+        }
+    }
+    function TestNumericReversion([string]$field, [string]$baseline, [string]$changed, [string]$equivalent, [string]$submit = 'Apply') {
+        $slider = [UiCheck]::Control($main, 'msctls_trackbar32', $field, $false)
+        if ($slider -eq [IntPtr]::Zero) { throw "Missing slider for $field" }
+        $parent = [UiCheck]::GetParent($slider)
+        $start = [UiCheck]::SendMessage($slider, 0x400, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+        $null = [UiCheck]::SendMessage($slider, 0x405, [IntPtr]1, [IntPtr]($start + 1))
+        $null = [UiCheck]::SendMessage($parent, 0x114, [IntPtr]5, $slider)
+        AssertDraftState $true "$field changed with slider" $submit
+        $null = [UiCheck]::SendMessage($slider, 0x405, [IntPtr]1, [IntPtr]$start)
+        $null = [UiCheck]::SendMessage($parent, 0x114, [IntPtr]5, $slider)
+        AssertDraftState $false "$field restored with slider" $submit
+
+        $edit = [UiCheck]::Control($main, 'Edit', $baseline, $false)
+        if ($edit -eq [IntPtr]::Zero) { throw "Missing numeric textbox for $field" }
+        $null = [UiCheck]::SetText($edit, 0xC, [IntPtr]::Zero, $changed)
+        AssertDraftState $true "$field changed with textbox" $submit
+        $null = [UiCheck]::SetText($edit, 0xC, [IntPtr]::Zero, $equivalent)
+        AssertDraftState $false "$field restored with equivalent numeric text" $submit
+    }
+    $p = Start-Process -FilePath $app -ArgumentList '--portable' -PassThru
+    $main = [IntPtr]::Zero
+    try {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 50
+            $p.Refresh()
+            $main = $p.MainWindowHandle
+        } while ($main -eq [IntPtr]::Zero -and !$p.HasExited -and $wait.ElapsedMilliseconds -lt 6000)
+        if ($main -eq [IntPtr]::Zero) { throw 'No window for the game profile editor fixture' }
+        Button 'Profile'
+
+        # A previously inherited toggle becomes included only while it differs from the GPU.
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+        $chillMin = 'Chill minimum frame rate'
+        $chillMax = 'Chill maximum frame rate'
+        $null = AssertRelatedControl $chillMin $false
+        $null = AssertRelatedControl $chillMax $false
+        Button 'Radeon Chill enabled'
+        $null = AssertProfileValue 'Radeon Chill' $true $true
+        $null = AssertRelatedControl $chillMin $false
+        $null = AssertRelatedControl $chillMax $false
+        Button 'Radeon Chill disabled'
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+        $null = AssertRelatedControl $chillMin $false
+        $null = AssertRelatedControl $chillMax $false
+
+        # A readable slider under an inherited Off toggle follows the toggle automatically.
+        Button 'Radeon Image Sharpening disabled'
+        $null = AssertProfileValue 'Radeon Image Sharpening' $true $true
+        $null = AssertRelatedControl 'Image sharpening strength' $true
+        $null = AssertRelatedControl 'Sharpen Desktop' $true 'Button' 'Sharpen Desktop disabled'
+        ClickRowStep '70' '+'
+        Button 'Radeon Image Sharpening enabled'
+        $null = AssertProfileValue 'Radeon Image Sharpening' $false $false
+        $null = AssertRelatedControl 'Image sharpening strength' $false
+        $null = AssertRelatedControl 'Sharpen Desktop' $false 'Button' 'Sharpen Desktop disabled'
+
+        # Editing a saved override back to its saved value keeps membership and clears the draft.
+        $null = AssertProfileValue 'Radeon Boost' $true $false
+        Button 'Radeon Boost enabled'
+        $null = AssertProfileValue 'Radeon Boost' $true $true
+        Button 'Radeon Boost disabled'
+        $null = AssertProfileValue 'Radeon Boost' $true $false
+
+        # Dropdown menu uses the real Win32 selection flow and returns to the GPU baseline.
+        Button 'Advanced Settings'
+        ChooseMenuItem 'Use application settings' 1 2
+        $null = AssertProfileValue 'Anti-aliasing mode' $true $true
+        $aaLevelCaption = '2' + [string][char]0x00d7
+        $null = AssertRelatedControl 'Anti-aliasing level' $true 'Button' $aaLevelCaption
+        ChooseMenuItem 'Override application settings' 0 2
+        $null = AssertProfileValue 'Anti-aliasing mode' $false $false
+        $null = AssertRelatedControl 'Anti-aliasing level' $false 'Button' $aaLevelCaption
+
+        # A single action includes the whole active group with both current limits.
+        Button 'Include Radeon Chill in preset'
+        $null = AssertProfileValue 'Radeon Chill' $true $true
+        $chillGroup = @((AssertRelatedControl $chillMin $true), (AssertRelatedControl $chillMax $true))
+        $groupBounds = foreach ($control in $chillGroup) {
+            $bounds = New-Object UiCheck+Rect
+            if (![UiCheck]::GetWindowRect($control, [ref]$bounds)) { throw 'Could not measure Chill rows' }
+            $bounds
+        }
+        if ($groupBounds[0].Left -ne $groupBounds[1].Left -or $groupBounds[0].Bottom -ge $groupBounds[1].Top) {
+            throw 'Chill rows should remain in order with aligned sliders'
+        }
+        ClickRowStep '50' '+'
+        Button 'Clear Radeon Chill from preset'
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+        $null = AssertRelatedControl $chillMin $false
+        Button 'Include Radeon Chill in preset'
+        ClickRowStep '50' '+'
+        Button 'Radeon Chill enabled'
+        $null = AssertRelatedControl $chillMin $false
+        Button 'Radeon Chill disabled'
+        $null = AssertProfileValue 'Radeon Chill' $true $true
+        $null = AssertRelatedControl $chillMin $true
+        $null = AssertRelatedControl $chillMax $true
+        Button 'Save Profile'
+        $null = AssertProfileValue 'Radeon Chill' $true $false
+        $line = [IO.File]::ReadAllLines($library)[-1]
+        if ($line -notmatch ' chill 1( |$)' -or $line -notmatch ' chill-min 51( |$)' -or $line -notmatch ' chill-max 140( |$)' -or
+            $line -notmatch ' boost-resolution 55( |$)') {
+            throw 'Saving should include both Chill limits and preserve an unavailable saved option'
+        }
+        ClickRowStep '51' '+'
+        AssertDraftState $true 'Chill minimum changed with step button' 'Save Profile'
+        ClickRowStep '52' ([string][char]0x2212)
+        AssertDraftState $false 'Chill minimum restored with step button' 'Save Profile'
+        TestNumericReversion $chillMin '51' '52' '051' 'Save Profile'
+        $maxEdit = [UiCheck]::Control($main, 'Edit', '140', $false)
+        if ($maxEdit -eq [IntPtr]::Zero) { throw 'Missing Chill maximum textbox' }
+        $null = [UiCheck]::SetText($maxEdit, 0xC, [IntPtr]::Zero, '')
+        AssertDraftState $false 'Empty grouped textbox kept its saved value' 'Save Profile'
+        $minEdit = [UiCheck]::Control($main, 'Edit', '051', $false)
+        if ($minEdit -eq [IntPtr]::Zero) { throw 'Missing Chill minimum textbox' }
+        $null = [UiCheck]::SetText($minEdit, 0xC, [IntPtr]::Zero, '50')
+        Button 'Save Profile'
+        $line = [IO.File]::ReadAllLines($library)[-1]
+        if ($line -notmatch ' chill-min 50( |$)' -or $line -notmatch ' chill-max 140( |$)') {
+            throw 'Using a GPU value or clearing a textbox must not drop a saved Chill limit'
+        }
+        Button 'Clear Radeon Chill from preset'
+        $null = AssertProfileValue 'Radeon Chill' $false $true
+        $null = AssertRelatedControl $chillMin $false
+        Button 'Save Profile'
+        $null = AssertRelatedControl $chillMin $false
+        if ([IO.File]::ReadAllLines($library)[-1] -match ' chill(-min|-max)? ') {
+            throw 'Clearing the parent left saved Chill limits'
+        }
+
+        # Unreadable dependent fields stay unavailable, even when the parent is saved as On.
+        $null = AssertProfileValue 'Radeon Boost' $true $false
+        AssertNoPresetAction 'Boost resolution'
+        Button 'Clear Radeon Boost from preset'
+        Button 'Save Profile'
+        if ([IO.File]::ReadAllLines($library)[-1] -match ' boost(-resolution)? ') {
+            throw 'Clearing Boost did not remove the unavailable saved resolution'
+        }
+
+        # Clearing an empty saved preset after an unsaved inclusion must also clear the draft.
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+        Button 'Radeon Chill enabled'
+        $null = AssertProfileValue 'Radeon Chill' $true $true
+        Button 'Clear Preset'
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+
+        # Capturing an already saved copy of the current driver values must not leave a draft.
+        Button 'Copy Current Settings'
+        Button 'Save Profile'
+        Button 'Copy Current Settings'
+        $null = WaitForButton 'Refresh'
+        $null = AssertProfileValue 'Radeon Chill' $true $false
+        Button 'Clear Preset'
+        Button 'Save Profile'
+        $null = AssertProfileValue 'Radeon Chill' $false $false
+
+        Button 'Global Graphics'
+        AssertDraftState $false 'Global Graphics initial state'
+        Button 'Radeon Chill enabled'
+        AssertDraftState $true 'Global Graphics toggle changed'
+        Button 'Radeon Chill disabled'
+        AssertDraftState $false 'Global Graphics toggle restored'
+        TestNumericReversion 'Chill minimum frame rate' '50' '51' '050'
+        Button 'Advanced Settings'
+        ChooseMenuItem 'Use application settings' 1 2
+        AssertDraftState $true 'Global Graphics dropdown changed'
+        ChooseMenuItem 'Override application settings' 0 2
+        AssertDraftState $false 'Global Graphics dropdown restored'
+
+        Button 'Display Settings'
+        AssertDraftState $false 'Display initial state'
+        Button 'AMD FreeSync enabled'
+        AssertDraftState $true 'Display toggle changed'
+        Button 'AMD FreeSync disabled'
+        AssertDraftState $false 'Display toggle restored'
+        Button 'Color Settings'
+        TestNumericReversion 'Color brightness' '17' '18' '017'
+        $gamma = [UiCheck]::Control($main, 'Edit', '', $false)
+        if ($gamma -eq [IntPtr]::Zero) { throw 'Missing gamma textbox' }
+        $null = [UiCheck]::SetText($gamma, 0xC, [IntPtr]::Zero, '2.410')
+        AssertDraftState $true 'Gamma changed' 'Apply Gamma'
+        $null = [UiCheck]::SetText($gamma, 0xC, [IntPtr]::Zero, '2.4')
+        AssertDraftState $false 'Gamma restored' 'Apply Gamma'
+
+        Button 'Performance'
+        Button 'Tuning'
+        AssertDraftState $false 'Tuning initial state'
+        TestNumericReversion 'Maximum frequency' '1000' '1001' '01000'
+        $fan = [UiCheck]::Control($main, 'Edit', '75', $false)
+        if ($fan -eq [IntPtr]::Zero) { throw 'Missing fan curve temperature textbox' }
+        $null = [UiCheck]::SetText($fan, 0xC, [IntPtr]::Zero, '76')
+        AssertDraftState $true 'Fan point changed'
+        $null = [UiCheck]::SetText($fan, 0xC, [IntPtr]::Zero, '075')
+        AssertDraftState $false 'Fan point restored with equivalent numeric text'
+        if (Test-Path -LiteralPath (Join-Path $data 'writes.txt')) { throw 'Profile editing unexpectedly applied driver settings' }
+        'PASS game profile reversion, one action per group, saved Chill limits, grouped row alignment, and unavailable controls'
+        'PASS Global Graphics, Display, gamma, Tuning and fan curve baseline reversion'
+
+        Button 'Gaming'
+        Button 'Profile'
+        Button 'Include Radeon Chill in preset'
+        ClickRowStep '50' '+'
+        ClickRowStep '140' '+'
+        Button 'Radeon Image Sharpening disabled'
+        ClickRowStep '70' '+'
+        Button 'Sharpen Desktop disabled'
+        Button 'FSR frame generation upgrade disabled'
+        $null = AssertRelatedControl 'FSR frame generation ratio' $true 'Button' ('2' + [string][char]0x00d7 + ' FSR')
+        ChooseMenuItem 'Off unless app specifies' 0 2
+        Button 'Enhanced Sync disabled'
+        Button 'Advanced Settings'
+        Button 'Frame Rate Target Control disabled'
+        ClickRowStep '90' '+'
+        ChooseMenuItem 'Use application settings' 1 2
+        ChooseMenuItem $aaLevelCaption 1 4
+        Button 'Morphological anti-aliasing enabled'
+        Button 'Anisotropic filtering disabled'
+        ChooseMenuItem ('2' + [string][char]0x00d7 + ' AF') 1 2
+        ChooseMenuItem 'AMD optimized' 2 3
+        ChooseMenuItem ('8' + [string][char]0x00d7 + ' tessellation') 1 2
+        Button 'Save Profile'
+        $line = [IO.File]::ReadAllLines($library)[-1]
+        $changed = [ordered]@{
+            'aa-mode' = 1; 'aa-level' = 2; 'anisotropic-filter' = 1; 'anisotropic-level' = 2
+            'chill-min' = 51; 'chill-max' = 141; 'enhanced-sync' = 1; 'frame-limit' = 1
+            'frame-limit-fps' = 91; 'fsr-frame-gen' = 1; 'morphological-aa' = 0; 'sharpening' = 1
+            'sharpness' = 71; 'sharpen-desktop' = 1; 'tessellation-mode' = 2; 'tessellation-level' = 1; 'vsync' = 0
+        }
+        foreach ($name in $changed.Keys) {
+            if ($line -notmatch (' ' + $name + ' ' + $changed[$name] + '( |$)')) { throw "Preset omitted $name" }
+        }
+        if ($line -notmatch ' chill 1( |$)' -or $line -notmatch ' fsr-frame-gen-ratio 1( |$)') {
+            throw 'The preset omitted a fixed or matching value from an active group'
+        }
+
+        # A previously saved toggle can become unreadable when its controlling mode changes outside the app.
+        New-Item -ItemType File -Path (Join-Path $data 'hide-inactive-morphological-aa') | Out-Null
+        Button 'Launch'
+        $launched = Join-Path $data 'launched.txt'
+        $wait.Restart()
+        do {
+            $launchText = try { [IO.File]::ReadAllText($launched) } catch [IO.IOException] { '' }
+            if ($launchText -match '(?m)^arguments ') { break }
+            Start-Sleep -Milliseconds 50
+        } while ($wait.ElapsedMilliseconds -lt 8000)
+        if ($launchText -notmatch '(?m)^arguments ') { throw 'The grouped preset did not reach game launch' }
+        $applied = @(($launchText -split '\r?\n') | Where-Object { $_ -and $_ -notlike 'arguments *' })
+        $expected = @($changed.Keys | ForEach-Object { "$_ $($changed[$_])" })
+        if (@(Compare-Object @($expected | Sort-Object) @($applied | Sort-Object)).Count) {
+            throw "Game saw unexpected graphics writes: $($applied -join ', ')"
+        }
+        if ([Array]::IndexOf($applied, 'aa-mode 1') -ge [Array]::IndexOf($applied, 'morphological-aa 0')) {
+            throw 'The saved Off toggle was written before its mode became readable'
+        }
+
+        $denyRestore = Join-Path $data 'fail-group-parent-restore'
+        New-Item -ItemType File -Path (Join-Path $data 'hide-inactive-sharpen-desktop') | Out-Null
+        New-Item -ItemType File -Path $denyRestore | Out-Null
+        Button 'Restore Previous Graphics'
+        $null = WaitForButton 'Refresh'
+        $partial = @([IO.File]::ReadAllLines((Join-Path $data 'writes.txt')) | Select-Object -Skip $applied.Count)
+        if ($partial -notcontains 'sharpness 70' -or $partial -notcontains 'sharpen-desktop 0' -or
+            $partial -contains 'sharpening 0') {
+            throw 'The first restoration should restore the children and leave the parent eligible for retry'
+        }
+        Remove-Item -LiteralPath $denyRestore
+        Button 'Restore Previous Graphics'
+        $null = WaitForButton 'Refresh'
+        $restored = @([IO.File]::ReadAllLines((Join-Path $data 'writes.txt')) | Select-Object -Skip $applied.Count)
+        $baseline = @(
+            'aa-mode 0', 'aa-level 1', 'anisotropic-filter 0', 'anisotropic-level 1', 'chill-min 50', 'chill-max 140',
+            'enhanced-sync 0', 'frame-limit 0', 'frame-limit-fps 90', 'fsr-frame-gen 0', 'morphological-aa 1',
+            'sharpening 0', 'sharpness 70', 'sharpen-desktop 0', 'tessellation-mode 0', 'tessellation-level 0', 'vsync 1'
+        )
+        if (@(Compare-Object @($baseline | Sort-Object) @($restored | Sort-Object)).Count) {
+            throw "The grouped preset was not fully restored: $($restored -join ', ')"
+        }
+        foreach ($write in @('sharpness 70', 'sharpen-desktop 0')) {
+            if ([Array]::IndexOf($restored, $write) -ge [Array]::IndexOf($restored, 'sharpening 0')) {
+                throw "Sharpening was disabled before $write was restored"
+            }
+        }
+        'PASS all simulated graphics groups saved, verified before game launch, restored in dependency order, and retried after rejection'
+    } finally {
+        if (!$p.HasExited -and $main -ne [IntPtr]::Zero) {
+            $discard = [UiCheck]::Button($main, 'Discard')
+            if ($discard -ne [IntPtr]::Zero) { $null = [UiCheck]::SendMessage($discard, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) }
+            $null = [UiCheck]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+            if (!$p.WaitForExit(6000)) { Stop-Process -Id $p.Id }
+        }
+    }
+    return
+}
 if ($LauncherRestoreTests) {
     if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
         throw 'Launcher restore tests require the simulated-driver executable'
@@ -448,7 +798,14 @@ function Smoke($name, $preset, [bool]$profileButton, $expectedTrace, [bool]$must
             if (!(Test-Path -LiteralPath $launch)) { throw "$name did not launch" }
             $observed = ([IO.File]::ReadAllText($launch) -replace '\r?\n','|')
             if ($observed -ne ($expectedTrace + 'arguments fixture arguments')) { throw "$name launch observed $observed" }
-            if ([IO.File]::ReadAllText($library) -notmatch '0 [1-9][0-9]+ "Test game"') { throw "$name lacks launch history" }
+            # The game can start before RedOverDrive finishes saving its launch history.
+            $wait.Restart()
+            do {
+                $history = try { [IO.File]::ReadAllText($library) } catch [System.IO.IOException] { '' }
+                if ($history -match '0 [1-9][0-9]+ "Test game"') { break }
+                Start-Sleep -Milliseconds 50
+            } while ($wait.ElapsedMilliseconds -lt 4000)
+            if ($history -notmatch '0 [1-9][0-9]+ "Test game"') { throw "$name lacks launch history" }
         } else {
             Start-Sleep -Milliseconds 600
             if (Test-Path -LiteralPath $launch) { throw "$name launched despite failure" }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RedOverDrive VERSION 0.3 LANGUAGES CXX RC)
+project(RedOverDrive VERSION 0.4 LANGUAGES CXX RC)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Use the MSVC x64 toolchain.")
@@ -63,6 +63,11 @@ if(BUILD_TESTING)
                 -Application $<TARGET_FILE:RedOverDriveSimulated>
                 -Output "${CMAKE_CURRENT_BINARY_DIR}/game-launch")
         set_tests_properties(GameLaunch PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+        add_test(NAME GameProfileEditor
+            COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_launch.ps1"
+                -Application $<TARGET_FILE:RedOverDriveSimulated>
+                -Output "${CMAKE_CURRENT_BINARY_DIR}/game-profile-editor" -ProfileEditTests)
+        set_tests_properties(GameProfileEditor PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
         add_test(NAME LauncherGameRestore
             COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_launch.ps1"
                 -Application $<TARGET_FILE:RedOverDriveSimulated>

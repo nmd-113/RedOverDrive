@@ -202,16 +202,24 @@ private:
     void changeGameExecutable(const GameId& id);
     void copyGamePath(const std::wstring& path);
     static bool canEditGameGraphics(const Field& field);
+    static std::optional<GameGraphicsProfile> currentGameGraphics(const Snapshot& snapshot);
     void updateGameGraphicsActions();
     static std::wstring gameValueActionLabel(std::wstring_view field, bool included);
     void updateGameValueButton(const std::wstring& key, std::wstring_view field, bool included);
+    enum class GameValueGroup { unchanged, include, exclude };
+    bool hasSavedGameOptions(std::wstring_view parent, const std::map<std::wstring, int>& profile) const;
+    GameValueGroup gameValueGroup(const Field& field, const std::map<std::wstring, int>& profile) const;
+    std::wstring gameGraphicsValue(const Field& field, const std::map<std::wstring, int>& profile) const;
+    std::wstring stageGameValue(const Field& field, const std::wstring& original, std::wstring next,
+                                bool explicitSelection = false);
+    void clearGameGraphicsDraft();
     std::optional<GameGraphicsProfile> gameGraphicsBase(const Game& game) const;
     int gameProfile(const Canvas* canvas, const Game& game, int y, int width);
     void savePreferences(bool reset = false);
     void saveWindowState();
     void openPath(const fs::path& path);
     void settingRow(const Canvas* canvas, const Field& field, int x, int y, int w,
-                    const std::map<std::wstring, int>* profile);
+                    const std::map<std::wstring, int>* profile, int labelInset, bool repeatedRequirement);
     int fieldRows(const Canvas* canvas, Group group, int y, int width);
     int settingRows(const Canvas* canvas, std::span<const Field* const> fields, int y, int width,
                     const std::map<std::wstring, int>* profile = nullptr);
@@ -297,6 +305,8 @@ private:
     HBRUSH editBackground_{};
     std::map<std::wstring, Control> controls_;
     std::map<std::wstring, std::wstring> draft_;
+    std::set<std::wstring> explicitlyIncludedGameValues_;
+    void clearDraft() { draft_.clear(); explicitlyIncludedGameValues_.clear(); }
     Snapshot snapshot_;
     std::wstring selectedGpuKey_;
     Metrics metrics_;

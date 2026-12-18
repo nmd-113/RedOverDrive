@@ -119,8 +119,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int command) {
         module.resize(size);
         data = at::fs::path(module).parent_path() / L"Data";
     } else data = at::dataFolder();
-    // Earlier builds use this lock and can share the same saved data.
-    HANDLE instanceLock = CreateMutexW(nullptr, FALSE, L"Local\\AdrenalinTuner.UI.1");
+    HANDLE instanceLock = CreateMutexW(nullptr, FALSE, at::instanceMutexName);
     if (!instanceLock) return 2;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND previous = FindWindowW(at::mainWindowClass, nullptr);

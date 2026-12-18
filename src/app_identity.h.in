@@ -13,7 +13,14 @@
 namespace at {
 
 inline constexpr wchar_t appName[] = REDOVERDRIVE_NAME_W;
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+inline constexpr wchar_t mainWindowClass[] = REDOVERDRIVE_NAME_W L".Test.Main";
+inline constexpr wchar_t instanceMutexName[] = L"Local\\RedOverDrive.Test.UI.1";
+#else
 inline constexpr wchar_t mainWindowClass[] = REDOVERDRIVE_NAME_W L".Main";
+// Earlier builds use this lock and can share the same saved data.
+inline constexpr wchar_t instanceMutexName[] = L"Local\\AdrenalinTuner.UI.1";
+#endif
 
 } // namespace at
 #endif

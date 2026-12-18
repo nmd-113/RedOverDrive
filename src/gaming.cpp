@@ -71,6 +71,74 @@ bool App::canEditGameGraphics(const Field& field) {
     return field.group == Group::graphics && field.value && !field.readOnly && !field.systemWide && field.accepts(*field.value);
 }
 
+bool App::hasSavedGameOptions(std::wstring_view parent, const std::map<std::wstring, int>& profile) const {
+    return std::ranges::any_of(snapshot_.fields, [&](const Field& field) {
+        return field.group == Group::graphics && field.dependency.parent == parent && profile.contains(field.key);
+    });
+}
+
+App::GameValueGroup App::gameValueGroup(const Field& field, const std::map<std::wstring, int>& profile) const {
+    const auto& dependency = field.dependency;
+    if (dependency.parent.empty()) return GameValueGroup::unchanged;
+    const auto parent = draft_.find(std::wstring(gameGraphicsPrefix) + dependency.parent);
+    if (parent != draft_.end()) {
+        return parent->second == std::to_wstring(dependency.required) ||
+            (dependency.alternate && parent->second == std::to_wstring(*dependency.alternate)) ?
+            GameValueGroup::include : GameValueGroup::exclude;
+    }
+    const auto saved = profile.find(dependency.parent);
+    if (saved != profile.end())
+        return dependency.allows(saved->second) ? GameValueGroup::include : GameValueGroup::unchanged;
+    // Older presets could save an option while inheriting its controller from the GPU.
+    const auto controller = std::ranges::find(snapshot_.fields, dependency.parent, &Field::key);
+    return controller != snapshot_.fields.end() && dependency.allows(controller->value) &&
+        hasSavedGameOptions(dependency.parent, profile) ? GameValueGroup::include : GameValueGroup::unchanged;
+}
+
+std::wstring App::gameGraphicsValue(const Field& field, const std::map<std::wstring, int>& profile) const {
+    // Keep individual edits while a parent is temporarily disabled so undo can reveal them again.
+    const auto group = gameValueGroup(field, profile);
+    if (group == GameValueGroup::exclude) return {};
+    const auto key = std::wstring(gameGraphicsPrefix) + field.key;
+    if (const auto staged = draft_.find(key); staged != draft_.end()) return staged->second;
+    if (const auto saved = profile.find(field.key); saved != profile.end()) return std::to_wstring(saved->second);
+    if (group == GameValueGroup::include && canEditGameGraphics(field))
+        return std::to_wstring(*field.value);
+    return {};
+}
+
+std::wstring App::stageGameValue(const Field& field, const std::wstring& original,
+                                 std::wstring next, bool explicitSelection) {
+    const auto key = std::wstring(gameGraphicsPrefix) + field.key;
+    const auto current = std::to_wstring(*field.value);
+    if (next.empty() && !field.dependency.parent.empty()) next = original.empty() ? current : original;
+    if (next.empty()) explicitlyIncludedGameValues_.erase(key);
+    else if (explicitSelection && original.empty()) explicitlyIncludedGameValues_.insert(key);
+
+    // An edited inherited value becomes inherited again when it matches the GPU.
+    // An explicit Include action must still be able to save that same value.
+    if (original.empty() && next == current && !explicitlyIncludedGameValues_.contains(key)) next.clear();
+    const auto index = selectedGame_ && (!field.dependency.parent.empty() || next.empty()) ?
+        findGame(*selectedGame_) : std::nullopt;
+    const auto graphics = index ? gameGraphicsBase(games_[*index]) : std::nullopt;
+    const std::map<std::wstring, int> empty;
+    const auto& profile = graphics ? graphics->values : empty;
+    const bool clearsLegacyGroup = explicitSelection && next.empty() && hasSavedGameOptions(field.key, profile);
+    if (next == original && !clearsLegacyGroup) {
+        draft_.erase(key);
+        if (next.empty() && !hasSavedGameOptions(field.key, profile)) {
+            for (const auto& option : snapshot_.fields)
+                if (option.dependency.parent == field.key) draft_.erase(std::wstring(gameGraphicsPrefix) + option.key);
+        }
+    } else draft_[key] = next;
+    return field.dependency.parent.empty() ? next : gameGraphicsValue(field, profile);
+}
+
+void App::clearGameGraphicsDraft() {
+    std::erase_if(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); });
+    explicitlyIncludedGameValues_.clear();
+}
+
 std::optional<size_t> App::findGame(const GameId& id) const {
     const auto found = std::ranges::find_if(games_, [&](const Game& game) {
         return game.steam == id.steam && sameTarget(game.target, id.target);
@@ -96,14 +164,22 @@ std::optional<GameGraphicsProfile> App::gameGraphicsBase(const Game& game) const
     const auto mode = draft_.find(graphicsDraftMode);
     if (mode == draft_.end()) return game.graphics;
     if (mode->second == L"clear") return std::nullopt;
-    const auto* gpu = device();
-    if (!gpu) return std::nullopt;
+    return currentGameGraphics(snapshot_);
+}
+
+std::optional<GameGraphicsProfile> App::currentGameGraphics(const Snapshot& snapshot) {
+    const auto gpu = std::ranges::find(snapshot.devices, snapshot.gpu, &Device::key);
+    if (gpu == snapshot.devices.end() || gpu->modelKey.empty()) return std::nullopt;
     GameGraphicsProfile captured{gpu->modelKey, gpu->name, {}};
-    for (const auto& field : snapshot_.fields) {
-        if (canEditGameGraphics(field) && (!field.needsParent(*field.value) || !inactiveDependency(field)))
-            captured.values.emplace(field.key, *field.value);
+    for (const auto& field : snapshot.fields) {
+        if (!canEditGameGraphics(field)) continue;
+        if (field.needsParent(*field.value)) {
+            const auto parent = std::ranges::find(snapshot.fields, field.dependency.parent, &Field::key);
+            if (parent == snapshot.fields.end() || !field.dependency.allows(parent->value)) continue;
+        }
+        captured.values.emplace(field.key, *field.value);
     }
-    return captured;
+    return captured.values.empty() ? std::nullopt : std::optional(std::move(captured));
 }
 
 void App::stageGameGraphics(const GameId& id) {
@@ -145,13 +221,18 @@ void App::captureGameGraphics(const GameId& id) {
         auto current = std::get<Snapshot>(std::move(result));
         const bool stillEditing = page_ == Page::gaming && tab_ == 2 && selectedGame_ &&
             selectedGame_->steam == id.steam && sameTarget(selectedGame_->target, id.target);
-        const auto gpu = std::ranges::find(current.devices, gpuKey, &Device::key);
         if (stillEditing) {
-            if (current.gpu == gpuKey && gpu != current.devices.end() && !gpu->modelKey.empty() &&
-                std::ranges::any_of(current.fields, canEditGameGraphics)) {
-                std::erase_if(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); });
-                draft_[graphicsDraftMode] = L"capture";
-                notify(L"Current GPU settings copied. Select Save Profile to keep the preset.");
+            const auto index = findGame(id);
+            const auto captured = currentGameGraphics(current);
+            if (index && current.gpu == gpuKey && captured) {
+                clearGameGraphicsDraft();
+                if (captured == games_[*index].graphics) {
+                    draft_.erase(graphicsDraftMode);
+                    notify(L"Current GPU settings already match the saved preset.");
+                } else {
+                    draft_[graphicsDraftMode] = L"capture";
+                    notify(L"Current GPU settings copied. Select Save Profile to keep the preset.");
+                }
             } else {
                 notify(L"The selected GPU's graphics settings could not be captured.");
             }
@@ -176,28 +257,42 @@ void App::saveGame(const GameId& id) {
         return;
     }
     applyText(L"game-edit/note", next.note);
-    if (const auto restore = draft_.find(L"game-edit/restore-on-exit"); restore != draft_.end())
-        next.restoreGraphicsOnExit = restore->second == L"1";
     if (next.usesLauncher()) {
         applyText(L"game-edit/tracked-executable", next.trackedExecutable);
-        if (next.steam && next.restoreGraphicsOnExit && next.trackedExecutable.empty()) {
-            notify(L"Choose the actual game executable to enable automatic restoration for Steam.");
-            return;
-        }
     }
     if (!next.usesLauncher()) {
         applyText(L"game-edit/arguments", next.arguments);
         applyText(L"game-edit/executable", next.target);
+        if (!sameTarget(next.target, game.target)) next.restoreGraphicsOnExit = false;
         if (const auto duplicate = findGame({next.target, false}); duplicate && duplicate != index) {
             notify(L"That executable is already in your library.");
             return;
         }
     }
+    if (const auto restore = draft_.find(L"game-edit/restore-on-exit"); restore != draft_.end())
+        next.restoreGraphicsOnExit = restore->second == L"1";
+    if (next.steam && next.restoreGraphicsOnExit && next.trackedExecutable.empty()) {
+        notify(L"Choose the actual game executable to enable automatic restoration for Steam.");
+        return;
+    }
     next.graphics = gameGraphicsBase(game);
     const auto* gpu = device();
+    std::map<std::wstring, std::wstring> values;
     for (const auto& [path, text] : draft_) {
-        if (!path.starts_with(gameGraphicsPrefix)) continue;
-        const auto key = path.substr(gameGraphicsPrefix.size());
+        if (path.starts_with(gameGraphicsPrefix)) values.emplace(path.substr(gameGraphicsPrefix.size()), text);
+    }
+    if (gpu && (!next.graphics || next.graphics->gpuModel == gpu->modelKey)) {
+        const std::map<std::wstring, int> empty;
+        const auto& base = next.graphics ? next.graphics->values : empty;
+        for (const auto& field : snapshot_.fields) {
+            if (field.group != Group::graphics || gameValueGroup(field, base) == GameValueGroup::unchanged) continue;
+            const auto value = gameGraphicsValue(field, base);
+            const auto saved = base.find(field.key);
+            if (value == (saved == base.end() ? L"" : std::to_wstring(saved->second))) values.erase(field.key);
+            else values[field.key] = value;
+        }
+    }
+    for (const auto& [key, text] : values) {
         if (text.empty()) {
             if (next.graphics) next.graphics->values.erase(key);
             continue;
@@ -224,7 +319,7 @@ void App::saveGame(const GameId& id) {
         return;
     }
     selectedGame_ = GameId{game.target, game.steam};
-    draft_.clear();
+    clearDraft();
     notify(L"Game profile saved.");
     sync(false);
 }
@@ -237,9 +332,10 @@ void App::changeGameExecutable(const GameId& id) {
     if (!file) return;
     if (_wcsicmp(file->extension().c_str(), L".exe") != 0) { notify(L"Choose a Windows executable."); return; }
     if (game.usesLauncher()) {
-        if (sameTarget(file->wstring(), game.trackedExecutable)) draft_.erase(L"game-edit/tracked-executable");
-        else draft_[L"game-edit/tracked-executable"] = file->wstring();
-        notify(L"Game process selected. Save to update the game profile.");
+        const auto next = !game.steam && sameTarget(file->wstring(), game.target) ? L"" : file->wstring();
+        if (sameTarget(next, game.trackedExecutable)) draft_.erase(L"game-edit/tracked-executable");
+        else draft_[L"game-edit/tracked-executable"] = next;
+        notify(draft_.contains(L"game-edit/tracked-executable") ? L"Game process selected. Save to update the game profile." : L"Game process matches the saved profile.");
         sync(false);
         return;
     }
@@ -247,9 +343,14 @@ void App::changeGameExecutable(const GameId& id) {
         notify(L"That executable is already in your library.");
         return;
     }
-    draft_[L"game-edit/executable"] = file->wstring();
-    draft_[L"game-edit/restore-on-exit"] = L"0";
-    notify(L"Executable selected. Save to update the game profile.");
+    const auto staged = draft_.find(L"game-edit/executable");
+    const auto& current = staged == draft_.end() ? game.target : staged->second;
+    if (sameTarget(file->wstring(), current)) return;
+    if (sameTarget(file->wstring(), game.target)) draft_.erase(L"game-edit/executable");
+    else draft_[L"game-edit/executable"] = file->wstring();
+    // A changed executable needs its own restore preference. Selecting the original path restores its saved preference.
+    draft_.erase(L"game-edit/restore-on-exit");
+    notify(draft_.contains(L"game-edit/executable") ? L"Executable selected. Save to update the game profile." : L"Executable matches the saved profile.");
     sync(false);
 }
 
@@ -433,17 +534,19 @@ App::GameGraphicsPlan App::planGameGraphics(const Snapshot& snapshot, const Game
         }
         for (const auto& [key, value] : graphics.values) {
             const auto field = std::ranges::find(snapshot.fields, key, &Field::key);
-            if (field != snapshot.fields.end() && field->needsParent(value)) {
+            if (field != snapshot.fields.end() && (field->needsParent(value) || field->readAfterParentChange)) {
                 const auto saved = graphics.values.find(field->dependency.parent);
                 const auto parent = std::ranges::find(snapshot.fields, field->dependency.parent, &Field::key);
                 auto parentValue = parent == snapshot.fields.end() ? std::nullopt : parent->value;
                 if (saved != graphics.values.end()) parentValue = saved->second;
                 if (parentValue && !field->dependency.allows(parentValue)) {
                     if (saved != graphics.values.end()) { result.inactive = true; continue; }
-                    result.error = L"Include the required setting for " + field->name + L" in the preset or enable it in Global Graphics.";
-                    return result;
+                    if (field->needsParent(value)) {
+                        result.error = L"Include the required setting for " + field->name + L" in the preset or enable it in Global Graphics.";
+                        return result;
+                    }
                 }
-                if (parentValue && field->readAfterParentChange && !field->readOnly && !field->systemWide &&
+                if (field->dependency.allows(parentValue) && field->readAfterParentChange && !field->readOnly && !field->systemWide &&
                     field->group == Group::graphics && field->accepts(value)) {
                     result.requiredParents.insert(field->dependency.parent);
                     continue;
@@ -542,6 +645,25 @@ Operation App::restoreGameGraphics(Driver& driver, std::vector<Edits>& applied) 
     while (!applied.empty()) {
         auto undo = applied.back();
         for (auto& change : undo.fields) std::swap(change.expected, change.value);
+        auto dependents = undo;
+        std::erase_if(dependents.fields, [&](const Change& change) {
+            const auto field = std::ranges::find(current.fields, change.key, &Field::key);
+            if (field == current.fields.end() || field->dependency.parent.empty()) return true;
+            const auto parent = std::ranges::find(undo.fields, field->dependency.parent, &Change::key);
+            return parent == undo.fields.end() || !field->dependency.allows(parent->expected) ||
+                field->dependency.allows(parent->value);
+        });
+        if (!dependents.fields.empty()) {
+            // Verify restored options while their parent is still active and the values are readable.
+            auto result = driver.apply(dependents);
+            if (!result.applied)
+                return {std::move(result.snapshot), L"Graphics restoration incomplete. " + result.message};
+            const auto restored = [&](const Change& change) {
+                return std::ranges::find(dependents.fields, change.key, &Change::key) != dependents.fields.end();
+            };
+            std::erase_if(applied.back().fields, restored);
+            std::erase_if(undo.fields, restored);
+        }
         auto result = driver.apply(undo);
         if (!result.applied)
             return {std::move(result.snapshot), L"Graphics restoration incomplete. " + result.message};
@@ -682,7 +804,7 @@ void App::removeGame(const GameId& id) {
     copy.erase(copy.begin() + static_cast<std::ptrdiff_t>(*index));
     if (!writeLibrary(localFile(L"games.atdata"), copy)) { notify(L"Could not update library."); return; }
     games_ = std::move(copy);
-    draft_.clear();
+    clearDraft();
     selectedGame_.reset();
     navigate(Page::gaming);
     notify(L"Game removed from the library.");
@@ -727,57 +849,83 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
     const auto* gpu = device();
     const bool matching = gpu && !gpu->modelKey.empty() && (!graphics || graphics->gpuModel == gpu->modelKey);
     const bool canCapture = gpu && !gpu->modelKey.empty() && std::ranges::any_of(snapshot_.fields, canEditGameGraphics);
+    constexpr int actionHeight = 33;
+    constexpr int regularActionTop = 113;
+    const bool shortViewport = y + regularActionTop + actionHeight > viewportHeight_;
+    const int actionsY = y + (shortViewport ? 64 : regularActionTop);
+    const int descriptionY = y + (shortViewport ? 104 : 58);
     if (c) {
-        c->panel(margin, y, w, 177);
+        c->panel(margin, y, w, 160);
         c->text(L"Graphics preset", margin + 18, y + 7, w - 36, 29, Face::section);
-        c->text(matching ? L"Launch target: " + gpuLabel(*gpu) : L"Select a compatible GPU for Launch",
+        c->text(matching ? L"Launch target: " + gpuLabel(*gpu) : graphics ?
+                L"Preset for " + (graphics->gpuName.empty() ? graphics->gpuModel : graphics->gpuName) :
+                L"Select a compatible GPU for Launch",
                 margin + 18, y + 36, w - 36, 21, Face::label, Color::muted);
-        c->paragraph(L"The preset applies to this GPU before launch. The game and Windows determine which GPU renders it.",
-            margin + 18, y + 57, w - 36, 37, Face::body, Color::muted);
-        const auto status = graphics ? L"Preset for " + (graphics->gpuName.empty() ? graphics->gpuModel : graphics->gpuName) :
-            canCapture ? L"Edit a setting or select + to include its current GPU value." :
+        const auto description = matching ?
+            L"The preset applies to this GPU before launch. The game and Windows determine which GPU renders it." :
+            graphics ? L"Select this profile's GPU model to edit the preset or launch the game." :
                 L"Select a supported GPU to create a preset.";
-        c->paragraph(status, margin + 18, y + 95, w - 36, 31, Face::secondary, Color::muted);
+        c->paragraph(description, margin + 18, descriptionY, w - 36, 32, Face::body, Color::muted);
+        if (matching && canCapture && !graphics)
+            c->text(L"Edit a setting or select + to include its current GPU value.", margin + 18, descriptionY + 32,
+                w - 36, 18, Face::secondary, Color::muted);
     }
-    button(L"game-stage-graphics", L"Review Preset", margin + 18, y + 130, 128, 33,
+    button(L"game-stage-graphics", L"Review Preset", margin + 18, actionsY, 128, actionHeight,
         [this, id] { stageGameGraphics(id); }, Style::accent, !busy_ && draft_.empty() && matching && game.graphics.has_value());
-    button(L"game-capture-graphics", L"Copy Current Settings", margin + 154, y + 130, 190, 33,
+    button(L"game-capture-graphics", L"Copy Current Settings", margin + 154, actionsY, 190, actionHeight,
         [this, id] { captureGameGraphics(id); }, Style::normal, !busy_ && canCapture, Glyph::copy);
-    button(L"game-clear-graphics", L"Clear Preset", margin + 352, y + 130, 114, 33, [this] {
-        std::erase_if(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); });
-        draft_[graphicsDraftMode] = L"clear";
-        notify(L"Preset cleared in the editor. Select Save Profile to keep this change.");
+    button(L"game-clear-graphics", L"Clear Preset", margin + 352, actionsY, 114, actionHeight, [this, hadPreset = game.graphics.has_value()] {
+        clearGameGraphicsDraft();
+        if (hadPreset) draft_[graphicsDraftMode] = L"clear";
+        else draft_.erase(graphicsDraftMode);
+        notify(hadPreset ? L"Preset cleared in the editor. Select Save Profile to keep this change." : L"Unsaved graphics preset cleared.");
         sync(false);
     }, Style::normal, !busy_ && (graphics.has_value() ||
         std::ranges::any_of(draft_, [](const auto& entry) { return entry.first.starts_with(gameGraphicsPrefix); })));
-    y += 191;
-
-    if (graphics && c && !matching)
-        c->text(L"Select this profile's GPU model to edit the preset or launch the game.", margin, y, w, 22, Face::secondary, Color::muted);
-    if (graphics && !matching) y += 27;
+    y += 174;
     if (matching && canCapture) {
         const std::map<std::wstring, int> empty;
         y = graphicsRows(c, y, w, graphics ? &graphics->values : &empty);
     }
-    if (graphics) for (const auto& [field, value] : graphics->values) {
-        const auto supported = std::ranges::find(snapshot_.fields, field, &Field::key);
-        if (matching && supported != snapshot_.fields.end() && canEditGameGraphics(*supported)) continue;
-        const auto key = std::wstring(gameGraphicsPrefix) + field;
-        const auto staged = draft_.find(key);
-        if (staged != draft_.end() && staged->second.empty()) continue;
-        const auto& label = supported == snapshot_.fields.end() ? field : supported->name;
+    const auto unavailableRow = [&](const std::wstring& label, const std::wstring& detail, const std::wstring& owner) {
         if (c) {
             c->panel(margin, y, w, 55);
             c->text(label, margin + 17, y + 4, w - 82, 21, Face::label);
-            c->text(L"Saved " + std::to_wstring(value) + L"   ·   editing unavailable", margin + 17,
-                y + 25, w - 82, 24, Face::secondary, Color::subtle);
+            c->text(detail, margin + 17, y + 25, w - 82, 24, Face::secondary, Color::subtle);
         }
-        button(L"game-gfx-remove/" + field, gameValueActionLabel(label, true),
-               margin + w - presetActionInset - presetActionSize, y + 11, presetActionSize, presetActionSize, [this, key] {
-            draft_[key] = L"";
-            sync(false);
-        }, Style::clearValue, !busy_);
+        if (!owner.empty()) {
+            button(L"game-gfx-remove/" + owner, gameValueActionLabel(label, true),
+                   margin + w - presetActionInset - presetActionSize, y + 11, presetActionSize, presetActionSize, [this, owner] {
+                draft_[std::wstring(gameGraphicsPrefix) + owner] = L"";
+                for (const auto& option : snapshot_.fields)
+                    if (option.dependency.parent == owner) draft_[std::wstring(gameGraphicsPrefix) + option.key] = L"";
+                sync(false);
+            }, Style::clearValue, !busy_);
+        }
         y += 61;
+    };
+    std::set<std::wstring> unavailableGroups;
+    if (graphics) for (const auto& [field, value] : graphics->values) {
+        const auto supported = std::ranges::find(snapshot_.fields, field, &Field::key);
+        if (matching && supported != snapshot_.fields.end() && canEditGameGraphics(*supported)) continue;
+        if (matching && supported != snapshot_.fields.end() &&
+            gameValueGroup(*supported, graphics->values) == GameValueGroup::exclude) continue;
+        const auto staged = draft_.find(std::wstring(gameGraphicsPrefix) + field);
+        if (staged != draft_.end() && staged->second.empty()) continue;
+        const auto& label = supported == snapshot_.fields.end() ? field : supported->name;
+        const auto detail = L"Saved " + std::to_wstring(value) + L"   ·   editing unavailable";
+        if (supported == snapshot_.fields.end() || supported->dependency.parent.empty()) {
+            unavailableRow(label, detail, field);
+            continue;
+        }
+        const auto& parentKey = supported->dependency.parent;
+        const auto parent = std::ranges::find(snapshot_.fields, parentKey, &Field::key);
+        const bool ownerVisible = graphics->values.contains(parentKey) ||
+            (matching && parent != snapshot_.fields.end() && canEditGameGraphics(*parent));
+        if (!ownerVisible && unavailableGroups.insert(parentKey).second) {
+            unavailableRow(parent == snapshot_.fields.end() ? parentKey : parent->name, L"Preset editing unavailable", parentKey);
+        }
+        unavailableRow(label, detail, L"");
     }
     button(L"game-details-link", L"Game Details", margin + w - 224, headerY + 13, 112, 32,
         [this, target = y] { jumpToSection(target); }, Style::normal);
@@ -820,7 +968,8 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
             margin + 18, y + 184, w - 36, 24, Face::secondary, Color::muted, DT_PATH_ELLIPSIS);
     }
     const auto stagedRestore = draft_.find(L"game-edit/restore-on-exit");
-    const bool restoreOnExit = stagedRestore == draft_.end() ? game.restoreGraphicsOnExit : stagedRestore->second == L"1";
+    const bool restoreBaseline = !draft_.contains(L"game-edit/executable") && game.restoreGraphicsOnExit;
+    const bool restoreOnExit = stagedRestore == draft_.end() ? restoreBaseline : stagedRestore->second == L"1";
     const int restoreY = game.usesLauncher() ? 211 : 199;
     if (c) {
         c->text(game.usesLauncher() ? L"Restore graphics when the game exits" : L"Restore graphics when this executable exits",
@@ -829,9 +978,9 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
                 24, Face::secondary, Color::muted);
     }
     button(L"game-restore-on-exit", restoreOnExit ? L"Restore graphics on exit enabled" : L"Restore graphics on exit disabled",
-        margin + w - 64, y + restoreY, 46, 34, [this, restoreOnExit, original = game.restoreGraphicsOnExit] {
+        margin + w - 64, y + restoreY, 46, 34, [this, restoreOnExit, restoreBaseline] {
             const bool next = !restoreOnExit;
-            if (next == original && !draft_.contains(L"game-edit/executable")) draft_.erase(L"game-edit/restore-on-exit");
+            if (next == restoreBaseline) draft_.erase(L"game-edit/restore-on-exit");
             else draft_[L"game-edit/restore-on-exit"] = next ? L"1" : L"0";
             sync(false);
         }, restoreOnExit ? Style::toggleOn : Style::toggle, !busy_ && !libraryUnreadable_ && !trackingPath.empty());

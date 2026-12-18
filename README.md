@@ -1,6 +1,6 @@
 # RedOverDrive
 
-RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. The [0.3 release](RELEASE_NOTES.md) updates FreeSync application on extended HDMI displays and adds automatic graphics restoration for Steam and Epic games.
+RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. Version 0.4 groups related controls in game presets, improves graphics restoration, and keeps preset actions visible on short, high-DPI windows. [Release notes](RELEASE_NOTES.md)
 
 ![RedOverDrive Home showing the selected Radeon GPU and live utilization, temperature, clock, and board power](docs/screenshots/home.png)
 
@@ -35,6 +35,10 @@ On a system with multiple AMD GPUs, use **Selected GPU** to choose the adapter y
 ### Save and reuse a game preset
 
 Open a game's **Profile**, edit the graphics settings or choose **Copy Current Settings**, then select **Save Profile**. **Launch** applies and verifies the saved settings on the selected GPU before starting the game. If the preset cannot be applied, the game stays closed and RedOverDrive shows the reason in the status bar. Games without a preset launch with the current settings.
+
+Select **+** on a feature to include its current GPU state, or enable the feature in the preset. An enabled feature includes its readable, indented options, such as both Radeon Chill frame-rate limits. Edit those values directly in the group. Select **×** on the feature to remove the whole group from the preset. Returning an automatically included setting to its current GPU value clears the draft for that setting.
+
+On short windows, **Review Preset**, **Copy Current Settings**, and **Clear Preset** appear above the help text. At narrower widths, grouped sliders move below their numeric values.
 
 Applied settings affect all games on the selected GPU. The game and Windows determine which GPU renders it. To change the Windows preference for a local executable, open **Windows Graphics Settings** from its profile. Use **Restore Previous Graphics** on the original adapter or **Keep Current Graphics** before applying another game preset. The recovery record is available while RedOverDrive is open. If launch fails immediately, RedOverDrive attempts to restore its verified changes. Steam handles the launch request independently after it accepts the handoff.
 
@@ -78,6 +82,13 @@ Open **Display**, select the monitor, change **AMD FreeSync**, then select **App
 <summary>Game Library</summary>
 
 ![RedOverDrive Game Library with example games, search, scan, profile, launch, and a Display Settings shortcut](docs/screenshots/game-library.png)
+
+</details>
+
+<details>
+<summary>Game Profiles</summary>
+
+![RedOverDrive Game Profile with Radeon Chill FPS limits and sharpening grouped beneath their feature switches](docs/screenshots/game-profile.png)
 
 </details>
 

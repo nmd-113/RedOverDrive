@@ -13,6 +13,7 @@ namespace at {
 namespace {
 
 constexpr int margin = 26, gap = 14;
+constexpr int presetOptionIndent = 22, presetOptionTrim = 6;
 constexpr std::array<const wchar_t*, metricCount> metricNames{L"GPU utilization", L"GPU temperature", L"Hotspot",
     L"GPU clock", L"VRAM clock", L"Board power", L"GPU chip power", L"Fan speed", L"VRAM used", L"GPU voltage",
     L"CPU utilization", L"System RAM used", L"Fullscreen FPS"};
@@ -38,9 +39,9 @@ bool hasSlider(const Field& field) {
 constexpr std::wstring_view graphicsOrder[]{
     L"rsr", L"afmf", L"afmf-algorithm", L"afmf-search", L"afmf-performance", L"afmf-fast-motion",
     L"anti-lag", L"boost", L"boost-resolution", L"chill", L"chill-min", L"chill-max",
-    L"sharpening", L"sharpness", L"sharpen-desktop", L"enhanced-sync", L"vsync",
+    L"sharpening", L"sharpness", L"sharpen-desktop", L"vsync", L"enhanced-sync",
     L"fsr-upgrade", L"fsr-frame-gen", L"fsr-frame-gen-ratio",
-    L"frame-limit", L"frame-limit-fps", L"aa-mode", L"aa-level", L"aa-method", L"morphological-aa",
+    L"frame-limit", L"frame-limit-fps", L"aa-mode", L"aa-level", L"morphological-aa", L"aa-method",
     L"anisotropic-filter", L"anisotropic-level", L"tessellation-mode", L"tessellation-level"
 };
 constexpr std::wstring_view advancedGraphicsStart = L"frame-limit";
@@ -199,7 +200,7 @@ std::vector<std::pair<std::wstring, std::map<std::wstring, std::wstring>>> App::
 }
 
 void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
-                     const std::map<std::wstring, int>* profile) {
+                     const std::map<std::wstring, int>* profile, int labelInset, bool repeatedRequirement) {
     const int rowWidth = w;
     auto baseline = field.value;
     if (profile) {
@@ -211,18 +212,34 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
     const auto original = baseline ? std::to_wstring(*baseline) : L"";
     const auto current = field.value ? std::to_wstring(*field.value) : L"";
     const auto staged = draft_.find(key);
-    const auto value = staged == draft_.end() ? original : staged->second;
+    const auto value = profile ? gameGraphicsValue(field, *profile) : staged == draft_.end() ? original : staged->second;
     const auto& effective = profile && value.empty() ? current : value;
-    const bool pending = staged != draft_.end() && value != original;
     const auto* dependency = inactiveDependency(field, profile);
-    const auto requirement = dependency ? dependencyHint(field, *dependency) : std::wstring{};
-    const auto presetHint = profile ? (value.empty() ? L"Uses current GPU value" : L"Included in preset") : L"";
-    const bool editable = !busy_ && (!tuning(field.group) || !snapshot_.tuningWriteBlocked) &&
+    const bool related = profile && !field.dependency.parent.empty();
+    const bool compactOption = related && labelInset > 0;
+    const bool pending = value != original && (!related || staged != draft_.end());
+    const bool groupEditable = !related || gameValueGroup(field, *profile) == GameValueGroup::include;
+    auto requirement = dependency ? dependencyHint(field, *dependency) : std::wstring{};
+    if (!groupEditable && !dependency) {
+        const auto parent = std::ranges::find(snapshot_.fields, field.dependency.parent, &Field::key);
+        if (parent != snapshot_.fields.end()) requirement = L"Include " + parent->name + L" in the preset";
+    }
+    const bool included = !value.empty() || (profile && !related && staged == draft_.end() &&
+        hasSavedGameOptions(field.key, *profile));
+    const auto presetHint = profile && !related ? (included ? L"Included in preset" :
+        L"Uses current GPU value") : L"";
+    const bool editable = !busy_ && groupEditable && (!tuning(field.group) || !snapshot_.tuningWriteBlocked) &&
         (!dependency || (field.toggle && effective == L"1"));
     const bool separateSlider = w < 780 && hasSlider(field);
-    const int labelWidth = hasSlider(field) && !separateSlider ? w - 468 : !field.options.empty() ? w - 275 : w - 234;
+    const int label = x + 17 + labelInset;
+    const int labelWidth = (hasSlider(field) && !separateSlider ? w - 468 : !field.options.empty() ? w - 275 : w - 234) - labelInset;
+    const int hintWidth = w - 188 - labelInset;
+    if (compactOption) y -= presetOptionTrim / 2;
+    const bool hasRequirement = !requirement.empty() && !repeatedRequirement;
+    const bool singleLine = compactOption && field.value && !field.readOnly &&
+        (field.toggle || !field.options.empty()) && !hasRequirement;
     if (c) {
-        c->text(field.name, x + 17, y + 8, labelWidth, 24, Face::label);
+        c->text(field.name, label, y + (singleLine ? 17 : 8), labelWidth, 24, Face::label);
         if (!field.value) {
             c->text(L"Unavailable", x + w - 162, y + 13, 144, 33, Face::body, Color::subtle, DT_RIGHT);
             std::wstring hint = L"Capability or current value unavailable";
@@ -235,29 +252,30 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
                 else if (dependency) hint = requirement + L", then apply to check availability";
                 else hint = L"Apply the pending mode to read this value";
             }
-            c->text(hint, x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
+            c->text(hint, label, y + 31, hintWidth, 19, Face::secondary, Color::subtle);
         } else if (field.readOnly && !field.toggle) {
             const auto index = field.optionIndex(*field.value);
             const auto displayValue = index ? field.options[*index] : std::to_wstring(*field.value) + L" " + field.unit;
             c->text(displayValue, x + w - 230, y + 12, 210, 33, Face::secondary, Color::muted, DT_RIGHT);
-            c->text(L"Status only", x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
+            c->text(L"Status only", label, y + 31, hintWidth, 19, Face::secondary, Color::subtle);
         } else if (!field.options.empty()) {
-            const auto hint = dependency ? requirement : profile ? presetHint :
+            const auto hint = hasRequirement ? requirement : profile ? presetHint :
                 pending ? L"Pending" : field.systemWide ? L"Applies to all GPUs" : L"";
-            c->text(hint, x + 17, y + 31, labelWidth, 19, Face::secondary, pending && !dependency ? Color::accent : Color::subtle);
+            c->text(hint, label, y + 31, labelWidth, 19, Face::secondary, pending && requirement.empty() ? Color::accent : Color::subtle);
         } else if (!field.toggle) {
             const auto& range = field.range;
-            const auto detail = dependency ? requirement : profile ?
-                std::wstring(presetHint) + L"  ·  " + std::to_wstring(range.minimum) + L"–" + std::to_wstring(range.maximum) + L" " + field.unit :
+            const auto presetRange = std::to_wstring(range.minimum) + L"–" + std::to_wstring(range.maximum) + L" " + field.unit;
+            const auto detail = hasRequirement ? requirement : related ? presetRange : profile ?
+                std::wstring(presetHint) + L"  ·  " + presetRange :
                 L"Driver range " + std::to_wstring(range.minimum) + L" to " + std::to_wstring(range.maximum) +
                     L" " + field.unit + L"  ·  Step " + std::to_wstring(range.step);
-            c->text(detail, x + 17, y + 31, labelWidth, 19, Face::secondary,
-                    pending && !dependency ? Color::accent : Color::subtle);
+            c->text(detail, label, y + 31, labelWidth, 19, Face::secondary,
+                    pending && requirement.empty() ? Color::accent : Color::subtle);
             c->text(field.unit, x + w - 50, y + 12, 41, 33, Face::secondary, Color::muted);
         } else {
             const bool enabled = effective == L"1";
             if (field.readOnly) {
-                c->text(L"Status only", x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
+                c->text(L"Status only", label, y + 31, hintWidth, 19, Face::secondary, Color::subtle);
                 c->text(enabled ? L"On" : L"Off", x + w - 88, y + 12, 70, 33, Face::secondary, Color::muted, DT_RIGHT);
             } else {
                 const wchar_t* scope = field.systemWide ? L"Applies to all GPUs" : L"";
@@ -265,18 +283,22 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
                     scope = pending ? (*field.value ? L"Pending · driver reports On" : L"Pending · driver reports Off") :
                                       L"AMD driver setting for this display";
                 }
-                c->text(dependency ? requirement : profile ? presetHint : scope,
-                        x + 17, y + 31, w - 188, 19, Face::secondary, Color::subtle);
+                c->text(hasRequirement ? requirement : profile ? presetHint : scope,
+                        label, y + 31, hintWidth, 19, Face::secondary, Color::subtle);
                 c->text(enabled ? L"On" : L"Off", x + w - 124, y + 12, 53, 33, Face::secondary, pending ? Color::accent : Color::muted, DT_RIGHT);
             }
         }
     }
     if (!field.value || field.readOnly) return;
-    const auto stageValue = [this, key, original, parentKey = field.key, preset = profile != nullptr](std::wstring next) {
+    const auto stageValue = [this, key, original, field, preset = profile != nullptr]
+        (std::wstring next, bool explicitSelection = false) {
+        if (preset) {
+            stageGameValue(field, original, std::move(next), explicitSelection);
+            return;
+        }
         if (next == original) draft_.erase(key); else draft_[key] = std::move(next);
-        if (preset) return;
         for (const auto& dependent : snapshot_.fields) {
-            if (dependent.dependency.parent != parentKey) continue;
+            if (dependent.dependency.parent != field.key) continue;
             const auto pendingValue = draft_.find(L"value/" + dependent.key);
             if (pendingValue != draft_.end() && (!dependent.toggle || pendingValue->second != L"0") &&
                 inactiveDependency(dependent))
@@ -305,11 +327,12 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
     } else {
         const int position = x + w - 177;
         if (hasSlider(field)) {
-            if (separateSlider) slider(field, key, value, baseline, x + 17, y + 50, w - 34, editable);
+            if (separateSlider) slider(field, key, value, baseline, label, y + 50, w - 34 - labelInset, editable);
             else slider(field, key, value, baseline, x + w - 440, y + 15, 206, editable);
         }
         edit(key, profile ? current : field.name, value, position, y + 15, 77,
-             profile ? std::optional(original) : std::nullopt, editable);
+             profile ? std::optional(related && original.empty() && groupEditable ? current : original) : std::nullopt,
+             editable);
         const auto step = [this, key, field, stageValue, preset = profile != nullptr](int direction) {
             const auto typed = input(key);
             wchar_t* end{};
@@ -329,16 +352,14 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
         button(L"plus/" + field.key, L"+", position + 83, y + 15, 28, 30,
             [step] { step(1); }, Style::iconButton, editable, Glyph::plus);
     }
-    if (profile) {
-        const bool included = !value.empty();
-        button(L"preset-value/" + key, gameValueActionLabel(field.name, included),
+    if (profile && !related) {
+        const auto action = L"preset-value/" + key;
+        button(action, gameValueActionLabel(field.name, included),
                x + rowWidth - presetActionInset - presetActionSize, y + 14, presetActionSize, presetActionSize,
-            [this, key, original, current, stageValue] {
-                const auto found = draft_.find(key);
-                const auto& active = found == draft_.end() ? original : found->second;
-                stageValue(active.empty() ? current : L"");
+            [this, action, current, stageValue] {
+                stageValue(controls_.at(action).style == Style::clearValue ? L"" : current, true);
                 sync(false);
-            }, included ? Style::clearValue : Style::includeValue, !busy_ && (included || !dependency));
+            }, included ? Style::clearValue : Style::includeValue, !busy_);
     }
 }
 
@@ -352,7 +373,8 @@ int App::graphicsRows(const Canvas* c, int y, int w, const std::map<std::wstring
     std::vector<const Field*> fields;
     for (const auto& field : snapshot_.fields) if (field.group == Group::graphics &&
         (!profile || canEditGameGraphics(field) ||
-         (field.readAfterParentChange && !field.systemWide && !profile->contains(field.key))))
+         (field.readAfterParentChange && !field.systemWide &&
+          (!profile->contains(field.key) || gameValueGroup(field, *profile) == GameValueGroup::exclude))))
         fields.push_back(&field);
     orderSettings(fields, graphicsOrder);
     const std::span<const Field* const> rows{fields};
@@ -388,7 +410,6 @@ int App::graphicsRows(const Canvas* c, int y, int w, const std::map<std::wstring
 
 int App::settingRows(const Canvas* c, std::span<const Field* const> fields, int y, int w,
                      const std::map<std::wstring, int>* profile) {
-    const auto height = [&](const Field& field) { return w - (profile ? presetActionColumn : 0) < 780 && hasSlider(field) ? 88 : 62; };
     if (fields.empty()) {
         if (c) {
             c->panel(margin, y, w, 74);
@@ -397,17 +418,44 @@ int App::settingRows(const Canvas* c, std::span<const Field* const> fields, int 
         }
         return y + 89;
     }
+    const auto group = [&](const Field& field) -> std::wstring_view {
+        if (field.group != Group::graphics) return field.key;
+        const auto& parent = field.dependency.parent;
+        if (!parent.empty() && std::ranges::any_of(fields, [&](const Field* row) { return row->key == parent; }))
+            return parent;
+        return field.key;
+    };
+    const bool stackSliders = w - (profile ? presetActionColumn : 0) < 780;
+    const auto height = [&](const Field& field, bool related) {
+        return (stackSliders && hasSlider(field) ? 88 : 62) - (profile && related ? presetOptionTrim : 0);
+    };
     int rowsHeight = 0;
-    for (const auto* field : fields) rowsHeight += height(*field);
+    for (const auto* field : fields) rowsHeight += height(*field, group(*field) != field->key);
     if (c) c->panel(margin, y, w, 14 + rowsHeight);
     y += 6;
     for (size_t i = 0; i < fields.size(); ++i) {
         const auto& field = *fields[i];
-        const int rowHeight = height(field);
+        const auto family = group(field);
+        const bool related = family != field.key;
+        const int rowHeight = height(field, related);
+        const bool followsOption = i && group(*fields[i - 1]) == family && fields[i - 1]->key != family;
+        const bool continues = i + 1 < fields.size() && group(*fields[i + 1]) == family;
         if (!c || (y + rowHeight >= scroll_ && y <= scroll_ + viewportHeight_)) {
-            if (c && i + 1 < fields.size())
-                c->line(margin + 16, y + rowHeight - 1, margin + w - 16, y + rowHeight - 1, Color::line);
-            settingRow(c, field, margin, y, w, profile);
+            if (c) {
+                if (related) {
+                    const int rail = margin + 21;
+                    const int branchY = y + 23;
+                    c->line(rail, y + (followsOption ? 0 : profile ? 5 : 7), rail,
+                        profile && !continues ? branchY + 1 : y + rowHeight - (continues ? 0 : 10), Color::line);
+                    if (profile) c->line(rail, branchY, rail + 8, branchY, Color::line);
+                }
+                if (!continues && i + 1 < fields.size())
+                    c->line(margin + 16, y + rowHeight - 1, margin + w - 16, y + rowHeight - 1, Color::line);
+            }
+            const bool repeatedRequirement = profile && related && followsOption &&
+                fields[i - 1]->value && !fields[i - 1]->readOnly && fields[i - 1]->dependency == field.dependency;
+            settingRow(c, field, margin, y, w, profile,
+                related ? (profile ? presetOptionIndent : 18) : 0, repeatedRequirement);
         }
         y += rowHeight;
     }

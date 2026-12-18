@@ -33,6 +33,12 @@ constexpr std::wstring_view secondGpu = L"fixture-b";
 struct GraphicsState {
     int mode{}, level{1};
     int chill{1}, boost{}, boostResolution{50};
+    std::map<std::wstring, int> profileOptions{
+        {L"chill-min", 50}, {L"chill-max", 140}, {L"sharpening", 0}, {L"sharpness", 70}, {L"sharpen-desktop", 0},
+        {L"frame-limit", 0}, {L"frame-limit-fps", 90}, {L"morphological-aa", 1},
+        {L"anisotropic-filter", 0}, {L"anisotropic-level", 1}, {L"tessellation-mode", 0}, {L"tessellation-level", 0},
+        {L"vsync", 1}, {L"enhanced-sync", 0}, {L"fsr-frame-gen", 0}, {L"fsr-frame-gen-ratio", 1}
+    };
 };
 }
 
@@ -127,6 +133,59 @@ Snapshot Driver::refresh(const std::wstring& key, const std::wstring&, bool reco
     if (graphics.boost) resolution.value = graphics.boostResolution;
     else resolution.readAfterParentChange = true;
     snapshot.fields = {mode, level, chill, boost, resolution};
+    if (std::filesystem::exists(impl_->data / L"profile-editor-fixture")) {
+        snapshot.fields.front().options = {L"Use application settings", L"Override application settings"};
+        auto& aaLevel = snapshot.fields[1];
+        aaLevel.value = graphics.level;
+        aaLevel.readAfterParentChange = false;
+        aaLevel.options = {L"2×", L"4×", L"8×", L"16×"};
+        aaLevel.optionValues = {1, 2, 3, 4};
+        const auto add = [&](Field field, SettingDependency dependency = {}, std::vector<std::wstring> options = {},
+                             std::vector<int> values = {}) {
+            field.value = graphics.profileOptions.at(field.key);
+            field.dependency = std::move(dependency);
+            field.options = std::move(options);
+            field.optionValues = std::move(values);
+            if ((field.key == L"morphological-aa" && !graphics.mode &&
+                 std::filesystem::exists(impl_->data / L"hide-inactive-morphological-aa")) ||
+                (field.key == L"sharpen-desktop" && !graphics.profileOptions.at(L"sharpening") &&
+                 std::filesystem::exists(impl_->data / L"hide-inactive-sharpen-desktop"))) {
+                field.value.reset();
+                field.readAfterParentChange = true;
+            }
+            snapshot.fields.push_back(std::move(field));
+        };
+        add({L"chill-min", L"Chill minimum frame rate", L"FPS", Group::graphics, {30, 150, 1}}, {L"chill", 1});
+        add({L"chill-max", L"Chill maximum frame rate", L"FPS", Group::graphics, {30, 150, 1}}, {L"chill", 1});
+        add({L"sharpening", L"Radeon Image Sharpening", L"", Group::graphics, {0, 1, 1}, {}, true});
+        add({L"sharpness", L"Image sharpening strength", L"%", Group::graphics, {0, 100, 1}}, {L"sharpening", 1});
+        add({L"sharpen-desktop", L"Sharpen Desktop", L"", Group::graphics, {0, 1, 1}, {}, true}, {L"sharpening", 1});
+        add({L"frame-limit", L"Frame Rate Target Control", L"", Group::graphics, {0, 1, 1}, {}, true});
+        add({L"frame-limit-fps", L"Target frame rate", L"FPS", Group::graphics, {30, 150, 1}}, {L"frame-limit", 1});
+        add({L"morphological-aa", L"Morphological anti-aliasing", L"", Group::graphics, {0, 1, 1}, {}, true}, {L"aa-mode", 1});
+        add({L"anisotropic-filter", L"Anisotropic filtering", L"", Group::graphics, {0, 1, 1}, {}, true});
+        add({L"anisotropic-level", L"Anisotropic filtering level", L"", Group::graphics, {1, 2, 1}}, {L"anisotropic-filter", 1},
+            {L"2× AF", L"4× AF"}, {1, 2});
+        add({L"tessellation-mode", L"Tessellation mode", L"", Group::graphics, {0, 2, 1}}, {},
+            {L"AMD optimized", L"Use application tessellation", L"Override application tessellation"});
+        add({L"tessellation-level", L"Maximum tessellation level", L"", Group::graphics, {0, 1, 1}}, {L"tessellation-mode", 2},
+            {L"8× tessellation", L"16× tessellation"});
+        add({L"vsync", L"Wait for vertical refresh", L"", Group::graphics, {0, 1, 1}}, {},
+            {L"Always off", L"Off unless app specifies"});
+        add({L"enhanced-sync", L"Enhanced Sync", L"", Group::graphics, {0, 1, 1}, {}, true}, {L"vsync", 0});
+        add({L"fsr-frame-gen", L"FSR frame generation upgrade", L"", Group::graphics, {0, 1, 1}, {}, true});
+        add({L"fsr-frame-gen-ratio", L"FSR frame generation ratio", L"", Group::graphics, {1, 1, 1}}, {L"fsr-frame-gen", 1},
+            {L"2× FSR"}, {1});
+        snapshot.fields.push_back({L"freesync", L"AMD FreeSync", L"", Group::display, {0, 1, 1}, 1, true});
+        snapshot.fields.push_back({L"display-brightness", L"Color brightness", L"", Group::display, {-100, 100, 1}, 17});
+        snapshot.fields.push_back({L"core-max", L"Maximum frequency", L"MHz", Group::core, {500, 3000, 1}, 1000});
+        snapshot.curve = {{30, 20}, {75, 80}};
+        snapshot.fanTemperature = {25, 100, 1};
+        snapshot.fanSpeed = {10, 100, 1};
+        snapshot.displays.front().colorMode = DisplayColorMode::sdr;
+        snapshot.displays.front().colorTarget = L"fixture-sdr";
+        snapshot.displayGamma = DisplayGamma{DisplayGamma::Mode::coefficient, {31308, 12920, 55, 55, 2400}};
+    }
     return snapshot;
 }
 Metrics Driver::sample(const std::wstring& key) {
@@ -147,10 +206,19 @@ Operation Driver::apply(const Edits& edits) {
     };
     if (desired(L"chill", graphics.chill) && desired(L"boost", graphics.boost))
         return {snapshot, L"Fixture detected conflicting Chill and Boost."};
+    if (graphics.profileOptions.at(L"sharpening") == 1 && desired(L"sharpening", 1) == 0 &&
+        std::filesystem::exists(impl_->data / L"fail-group-parent-restore"))
+        return {snapshot, L"Fixture rejected the first attempt to restore the parent."};
     for (const auto& change : edits.fields) {
         const auto field = std::ranges::find(snapshot.fields, change.key, &Field::key);
         if (field == snapshot.fields.end() || field->value != change.expected || !field->accepts(change.value))
             return {snapshot, L"Fixture rejected the baseline or setting."};
+        if (change.expected != change.value && field->needsParent(change.value)) {
+            const auto parent = std::ranges::find(snapshot.fields, field->dependency.parent, &Field::key);
+            if (parent == snapshot.fields.end() || !parent->value ||
+                !field->dependency.allows(desired(parent->key, *parent->value)))
+                return {snapshot, L"Fixture rejected a dependent value with an inactive parent."};
+        }
     }
     std::wofstream trace(impl_->data / L"writes.txt", std::ios::app);
     for (const auto& change : edits.fields) {
@@ -163,15 +231,24 @@ Operation Driver::apply(const Edits& edits) {
         else if (change.key == L"aa-level" && change.value == 4) {
             trace << L"rejected aa-level 4\n";
             return {refresh(edits.gpu, edits.display), L"Fixture driver rejected the level."};
-        } else graphics.level = change.value;
+        } else if (const auto option = graphics.profileOptions.find(change.key); option != graphics.profileOptions.end())
+            option->second = change.value;
+        else graphics.level = change.value;
         trace << change.key << L" " << change.value << L"\n";
     }
+    trace.close();
     // Simulate an executable disappearing after the app checked it and applied the preset.
     if (graphics.mode == 1 && std::filesystem::exists(impl_->data / L"remove-game-before-launch")) {
         std::error_code error;
         std::filesystem::remove(impl_->data.parent_path() / L"TestGame.exe", error);
     }
-    return {refresh(edits.gpu, edits.display), L"Changes applied and verified.", true};
+    auto latest = refresh(edits.gpu, edits.display);
+    const bool verified = std::ranges::all_of(edits.fields, [&](const Change& change) {
+        if (change.value == change.expected) return true;
+        const auto field = std::ranges::find(latest.fields, change.key, &Field::key);
+        return field != latest.fields.end() && field->value == change.value;
+    });
+    return {std::move(latest), verified ? L"Changes applied and verified." : L"Fixture read-back differed.", verified};
 }
 Operation Driver::setPreset(const Snapshot& snapshot, int) { return {snapshot}; }
 Operation Driver::startAutoTuning(const Snapshot& snapshot, AutoTuningMode) { return {snapshot}; }
