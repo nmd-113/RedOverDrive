@@ -30,19 +30,27 @@ enum class Glyph {
     refresh, play, plus, minus, close, check, search, folder, monitor, copy, trash, importFile, exportFile
 };
 
-struct Color {
-    static constexpr COLORREF background = RGB(17, 18, 22);
-    static constexpr COLORREF sidebar = RGB(23, 24, 29);
-    static constexpr COLORREF panel = RGB(27, 28, 34);
-    static constexpr COLORREF raised = RGB(34, 36, 44);
-    static constexpr COLORREF line = RGB(49, 51, 60);
-    static constexpr COLORREF text = RGB(244, 244, 247);
-    static constexpr COLORREF muted = RGB(169, 172, 183);
-    static constexpr COLORREF subtle = RGB(132, 138, 152);
-    static constexpr COLORREF accent = RGB(250, 96, 87);
-    static constexpr COLORREF fill = RGB(70, 37, 42);
-    static constexpr COLORREF green = RGB(126, 201, 168);
+struct ThemePalette {
+    COLORREF background, sidebar, panel, raised, line, controlBorder, disabledFill;
+    COLORREF text, muted, subtle, accent, fill, green;
+    COLORREF accentText, selectedText, switchFill, switchThumb, sliderRail;
+    COLORREF heroFill, heroBorder, menuHover;
 };
+
+inline constexpr ThemePalette darkPalette{
+    RGB(17, 18, 22), RGB(23, 24, 29), RGB(27, 28, 34), RGB(34, 36, 44), RGB(49, 51, 60), RGB(49, 51, 60), RGB(27, 28, 34),
+    RGB(244, 244, 247), RGB(169, 172, 183), RGB(132, 138, 152), RGB(250, 96, 87), RGB(70, 37, 42), RGB(126, 201, 168),
+    RGB(17, 18, 22), RGB(255, 162, 150), RGB(70, 37, 42), RGB(250, 96, 87), RGB(49, 51, 60),
+    RGB(31, 23, 31), RGB(77, 42, 48), RGB(34, 36, 44)
+};
+inline constexpr ThemePalette lightPalette{
+    RGB(243, 244, 246), RGB(249, 249, 251), RGB(255, 255, 255), RGB(247, 248, 250), RGB(220, 222, 226), RGB(184, 188, 195), RGB(235, 237, 240),
+    RGB(32, 34, 40), RGB(79, 84, 95), RGB(104, 110, 122), RGB(196, 50, 45), RGB(251, 233, 231), RGB(17, 113, 67),
+    RGB(255, 255, 255), RGB(167, 41, 36), RGB(196, 50, 45), RGB(255, 255, 255), RGB(200, 203, 210),
+    RGB(255, 245, 244), RGB(235, 204, 201), RGB(240, 241, 244)
+};
+// RedOverDrive has a single UI thread and one application window per process.
+inline const ThemePalette* colors = &darkPalette;
 
 struct Canvas {
     HDC dc{};
@@ -50,11 +58,11 @@ struct Canvas {
     int scale(int value) const { return MulDiv(value, dpi, 96); }
     RECT rect(int x, int y, int w, int h) const;
     void box(int x, int y, int w, int h, COLORREF fill) const;
-    void panel(int x, int y, int w, int h, COLORREF fill = Color::panel, COLORREF border = Color::line, int radius = 12) const;
+    void panel(int x, int y, int w, int h, COLORREF fill = colors->panel, COLORREF border = colors->line, int radius = 12) const;
     void line(int x1, int y1, int x2, int y2, COLORREF color, int weight = 1) const;
     void circle(int x, int y, int diameter, COLORREF fill) const;
     void text(std::wstring_view value, int x, int y, int w, int h, Face face = Face::body,
-              COLORREF color = Color::text, UINT align = DT_LEFT) const;
+              COLORREF color = colors->text, UINT align = DT_LEFT) const;
     void paragraph(std::wstring_view value, int x, int y, int w, int h, Face face, COLORREF color,
                    bool centerVertically = false) const;
     void icon(Glyph glyph, int x, int y, int size, COLORREF color) const;
@@ -117,6 +125,7 @@ private:
     static constexpr auto graphicsDraftMode = L"game-gfx-mode";
     static constexpr int presetActionSize = 32, presetActionInset = 16, presetActionColumn = presetActionSize + 12;
     void setup();
+    void applyTheme();
     void fonts();
     void windowIcons();
     void render(HWND window, bool shell);
@@ -208,6 +217,7 @@ private:
     void updateGameValueButton(const std::wstring& key, std::wstring_view field, bool included);
     enum class GameValueGroup { unchanged, include, exclude };
     bool hasSavedGameOptions(std::wstring_view parent, const std::map<std::wstring, int>& profile) const;
+    bool gameGroupEdited(std::wstring_view parent) const;
     GameValueGroup gameValueGroup(const Field& field, const std::map<std::wstring, int>& profile) const;
     std::wstring gameGraphicsValue(const Field& field, const std::map<std::wstring, int>& profile) const;
     std::wstring stageGameValue(const Field& field, const std::wstring& original, std::wstring next,
@@ -219,7 +229,7 @@ private:
     void saveWindowState();
     void openPath(const fs::path& path);
     void settingRow(const Canvas* canvas, const Field& field, int x, int y, int w,
-                    const std::map<std::wstring, int>* profile, int labelInset, bool repeatedRequirement);
+                    const std::map<std::wstring, int>* profile, bool compactOption, bool repeatedRequirement);
     int fieldRows(const Canvas* canvas, Group group, int y, int width);
     int settingRows(const Canvas* canvas, std::span<const Field* const> fields, int y, int width,
                     const std::map<std::wstring, int>* profile = nullptr);

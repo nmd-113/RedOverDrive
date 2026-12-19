@@ -235,6 +235,12 @@ Operation Driver::apply(const Edits& edits) {
             option->second = change.value;
         else graphics.level = change.value;
         trace << change.key << L" " << change.value << L"\n";
+        if (std::filesystem::exists(impl_->data / L"fail-graphics-after-write")) {
+            trace.close();
+            auto latest = refresh(edits.gpu, edits.display);
+            auto residual = verifiedGraphicsResidual(latest, edits.gpu, std::span(&change, 1));
+            return {std::move(latest), L"Fixture write succeeded but the transaction and rollback failed.", false, std::move(residual)};
+        }
     }
     trace.close();
     // Simulate an executable disappearing after the app checked it and applied the preset.

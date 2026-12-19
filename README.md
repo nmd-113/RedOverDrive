@@ -1,6 +1,6 @@
 # RedOverDrive
 
-RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. Version 0.4 groups related controls in game presets, improves graphics restoration, and keeps preset actions visible on short, high-DPI windows. [Release notes](RELEASE_NOTES.md)
+RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. Version 0.5 adds a light theme, reorganizes related settings into compact groups, and improves recovery when a game preset only partially applies. [Release notes](RELEASE_NOTES.md)
 
 ![RedOverDrive Home showing the selected Radeon GPU and live utilization, temperature, clock, and board power](docs/screenshots/home.png)
 
@@ -11,6 +11,8 @@ RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon 
 3. Use **Home** for live readings, or open **Gaming**, **Performance**, or **System / Settings** to change settings. The selected GPU, display, and driver determine which controls are available.
 
 RedOverDrive runs without an installer or administrator elevation. The release executable needs no separate .NET, WebView2, or Visual C++ redistributable installation.
+
+Use **System / Settings → Preferences → Light theme** to switch between the light and dark appearances. The choice is saved with your other preferences.
 
 ## Common tasks
 
@@ -36,11 +38,11 @@ On a system with multiple AMD GPUs, use **Selected GPU** to choose the adapter y
 
 Open a game's **Profile**, edit the graphics settings or choose **Copy Current Settings**, then select **Save Profile**. **Launch** applies and verifies the saved settings on the selected GPU before starting the game. If the preset cannot be applied, the game stays closed and RedOverDrive shows the reason in the status bar. Games without a preset launch with the current settings.
 
-Select **+** on a feature to include its current GPU state, or enable the feature in the preset. An enabled feature includes its readable, indented options, such as both Radeon Chill frame-rate limits. Edit those values directly in the group. Select **×** on the feature to remove the whole group from the preset. Returning an automatically included setting to its current GPU value clears the draft for that setting.
+Select **+** on a feature to include its current GPU state, or enable the feature in the preset. An enabled feature includes its readable, indented options, such as both Radeon Chill frame-rate limits. Edit those values directly in the group. Select **×** on the feature to remove the whole group from the preset. Returning an automatically included setting to its current GPU value clears the draft for that setting. Editing only game details leaves saved graphics values unchanged.
 
 On short windows, **Review Preset**, **Copy Current Settings**, and **Clear Preset** appear above the help text. At narrower widths, grouped sliders move below their numeric values.
 
-Applied settings affect all games on the selected GPU. The game and Windows determine which GPU renders it. To change the Windows preference for a local executable, open **Windows Graphics Settings** from its profile. Use **Restore Previous Graphics** on the original adapter or **Keep Current Graphics** before applying another game preset. The recovery record is available while RedOverDrive is open. If launch fails immediately, RedOverDrive attempts to restore its verified changes. Steam handles the launch request independently after it accepts the handoff.
+Applied settings affect all games on the selected GPU. The game and Windows determine which GPU renders it. To change the Windows preference for a local executable, open **Windows Graphics Settings** from its profile. Use **Restore Previous Graphics** on the original adapter or **Keep Current Graphics** before applying another game preset. The recovery record is available while RedOverDrive is open. If launch fails immediately, RedOverDrive attempts to restore its verified changes. If a driver transaction fails and leaves confirmed changes, **Restore Previous Graphics** allows a retry on the original adapter. Steam handles the launch request independently after it accepts the handoff.
 
 To restore graphics automatically, open the game's **Game Details**, enable **Restore graphics when the game exits**, and save the profile. For Steam, first use **Choose Game Executable** to select the EXE that runs during gameplay. Epic defaults to the executable from its installation record. Choose a different EXE if the default starts a separate game process. Steam and Epic still launch through their clients. For a directly launched game, RedOverDrive follows the executable it starts. Keep RedOverDrive open until the game exits.
 

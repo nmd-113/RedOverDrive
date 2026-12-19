@@ -40,7 +40,7 @@ LRESULT CALLBACK trackMouse(HWND window, UINT msg, WPARAM w, LPARAM l, UINT_PTR 
         RECT area{};
         GetClientRect(window, &area);
         const auto dc = reinterpret_cast<HDC>(w);
-        SetDCBrushColor(dc, Color::panel);
+        SetDCBrushColor(dc, colors->panel);
         FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         return 1;
     }
@@ -111,7 +111,7 @@ Gdiplus::Color smoothColor(COLORREF color) {
 void drawKeyboardFocus(HDC dc, RECT area, int inset, int stroke) {
     InflateRect(&area, -inset, -inset);
     if (IsRectEmpty(&area)) return;
-    const auto pen = CreatePen(PS_SOLID, stroke, Color::text);
+    const auto pen = CreatePen(PS_SOLID, stroke, colors->text);
     if (!pen) return;
     const auto previousPen = SelectObject(dc, pen);
     const auto previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -372,23 +372,39 @@ void App::setup() {
     if (!scrollTimer_)
         scrollTimer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_MODIFY_STATE | SYNCHRONIZE);
     fonts();
-    editBackground_ = CreateSolidBrush(Color::raised);
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-    const COLORREF caption = Color::sidebar;
-    DwmSetWindowAttribute(hwnd_, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
     viewport_ = CreateWindowExW(WS_EX_CONTROLPARENT, bodyClass, L"Page content",
         WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, hwnd_, nullptr, instance_, this);
     tooltip_ = CreateWindowExW(0, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr, instance_, nullptr);
     if (tooltip_) {
         SetWindowTheme(tooltip_, L"", L"");
-        SendMessageW(tooltip_, TTM_SETTIPBKCOLOR, Color::raised, 0);
-        SendMessageW(tooltip_, TTM_SETTIPTEXTCOLOR, Color::text, 0);
         SendMessageW(tooltip_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[0]), FALSE);
     }
+    applyTheme();
     notice_ = L"Connecting to the AMD driver…";
     worker_ = std::make_unique<Worker>(hwnd_, disabled_, local_);
+}
+
+void App::applyTheme() {
+    const auto* next = prefs_.lightTheme ? &lightPalette : &darkPalette;
+    if (editBackground_ && colors == next) return;
+    const auto brush = CreateSolidBrush(next->raised);
+    if (!brush) return;
+    const auto previous = std::exchange(editBackground_, brush);
+    colors = next;
+    if (previous) DeleteObject(previous);
+
+    const BOOL dark = next == &darkPalette;
+    DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd_, DWMWA_CAPTION_COLOR, &colors->sidebar, sizeof(COLORREF));
+    DwmSetWindowAttribute(hwnd_, DWMWA_TEXT_COLOR, &colors->text, sizeof(COLORREF));
+    if (tooltip_) {
+        SendMessageW(tooltip_, TTM_POP, 0, 0);
+        SendMessageW(tooltip_, TTM_SETTIPBKCOLOR, colors->raised, 0);
+        SendMessageW(tooltip_, TTM_SETTIPTEXTCOLOR, colors->text, 0);
+    }
+    // Include native edit borders and the caption in the repaint when changing theme.
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
 void App::windowIcons() {
@@ -497,8 +513,8 @@ LRESULT CALLBACK App::windowProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     case WM_CTLCOLORBTN: {
         const auto dc = reinterpret_cast<HDC>(w);
-        SetBkColor(dc, Color::sidebar);
-        SetDCBrushColor(dc, Color::sidebar);
+        SetBkColor(dc, colors->sidebar);
+        SetDCBrushColor(dc, colors->sidebar);
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case workerMessage: app->worker_->dispatch(); return 0;
@@ -587,14 +603,14 @@ LRESULT CALLBACK App::contentProc(HWND window, UINT msg, WPARAM w, LPARAM l) {
     case WM_HSCROLL: app->command(reinterpret_cast<HWND>(l), BN_CLICKED); return 0;
     case WM_CTLCOLORBTN: {
         const auto dc = reinterpret_cast<HDC>(w);
-        SetBkColor(dc, Color::panel);
-        SetDCBrushColor(dc, Color::panel);
+        SetBkColor(dc, colors->panel);
+        SetDCBrushColor(dc, colors->panel);
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
-        SetTextColor(reinterpret_cast<HDC>(w), IsWindowEnabled(reinterpret_cast<HWND>(l)) ? Color::text : Color::subtle);
-        SetBkColor(reinterpret_cast<HDC>(w), Color::raised);
+        SetTextColor(reinterpret_cast<HDC>(w), IsWindowEnabled(reinterpret_cast<HWND>(l)) ? colors->text : colors->subtle);
+        SetBkColor(reinterpret_cast<HDC>(w), colors->raised);
         return reinterpret_cast<LRESULT>(app->editBackground_);
     case WM_MOUSEWHEEL:
         app->wheelScroll(GET_WHEEL_DELTA_WPARAM(w));
@@ -653,14 +669,14 @@ void App::render(HWND window, bool shell) {
     if (target && r.right > 0 && r.bottom > 0) {
         const PaintBuffer buffer(target, r.right, r.bottom);
         Canvas canvas{buffer.dc(), dpi_, &fonts_};
-        canvas.box(0, 0, dp(r.right) + 1, dp(r.bottom) + 1, Color::background);
+        canvas.box(0, 0, dp(r.right) + 1, dp(r.bottom) + 1, colors->background);
         if (shell) drawShell(&canvas);
         else {
             layout(&canvas);
             if (totalHeight_ > viewportHeight_) {
                 canvas.panel(layoutWidth_ + 3, scrollPadding, 5, viewportHeight_ - scrollPadding * 2,
-                             Color::panel, Color::panel, 5);
-                canvas.panel(layoutWidth_ + 2, thumbY(), 7, thumbSize(), Color::subtle, Color::subtle, 6);
+                             colors->panel, colors->panel, 5);
+                canvas.panel(layoutWidth_ + 2, thumbY(), 7, thumbSize(), colors->subtle, colors->subtle, 6);
             }
         }
         buffer.present(paint.rcPaint);
@@ -673,25 +689,25 @@ void App::drawShell(const Canvas* c) {
     GetClientRect(hwnd_, &r);
     const int w = dp(r.right), h = dp(r.bottom);
     if (c) {
-        c->box(0, 0, sidebarWidth, h, Color::sidebar);
-        c->box(sidebarWidth, 0, w - sidebarWidth, headerHeight, Color::sidebar);
-        c->line(sidebarWidth - 1, 0, sidebarWidth - 1, h, Color::line);
-        c->line(sidebarWidth, headerHeight - 1, w, headerHeight - 1, Color::line);
+        c->box(0, 0, sidebarWidth, h, colors->sidebar);
+        c->box(sidebarWidth, 0, w - sidebarWidth, headerHeight, colors->sidebar);
+        c->line(sidebarWidth - 1, 0, sidebarWidth - 1, h, colors->line);
+        c->line(sidebarWidth, headerHeight - 1, w, headerHeight - 1, colors->line);
         if (windowIcon_) DrawIconEx(c->dc, c->scale(18), c->scale((headerHeight - 32) / 2), windowIcon_,
                                     c->scale(32), c->scale(32), 0, nullptr, DI_NORMAL);
         c->text(appName, 60, 0, 151, headerHeight, Face::brand);
-        c->text(L"Selected GPU", w - 461, 16, 104, 36, Face::label, Color::muted, DT_RIGHT);
+        c->text(L"Selected GPU", w - 461, 16, 104, 36, Face::label, colors->muted, DT_RIGHT);
         const int footerY = h - footerHeight;
         constexpr int versionWidth = 90, sidePadding = 24;
-        c->line(0, footerY, w, footerY, Color::line);
-        c->box(0, footerY + 1, w, footerHeight - 1, Color::sidebar);
+        c->line(0, footerY, w, footerY, colors->line);
+        c->box(0, footerY + 1, w, footerHeight - 1, colors->sidebar);
         if (!notice_.empty() || !device()) {
             const auto& message = notice_.empty() ? snapshot_.status : notice_;
             c->paragraph(message, sidePadding, footerY + 1, w - versionWidth - sidePadding * 2 - 12,
-                         footerHeight - 2, Face::secondary, Color::muted, true);
+                         footerHeight - 2, Face::secondary, colors->muted, true);
         }
         c->text(L"v" REDOVERDRIVE_VERSION_W, w - sidePadding - versionWidth, footerY + 1, versionWidth,
-                footerHeight - 1, Face::secondary, Color::muted, DT_RIGHT);
+                footerHeight - 1, Face::secondary, colors->muted, DT_RIGHT);
         if (hasEditBar()) drawEditBar(c);
     }
     for (size_t i = 0; i < pageNames.size(); ++i) {
@@ -738,8 +754,8 @@ void App::drawEditBar(const Canvas* c) {
     GetClientRect(hwnd_, &r);
     const int w = dp(r.right), y = dp(r.bottom) - footerHeight - editBarHeight;
     if (c) {
-        c->box(sidebarWidth, y, w - sidebarWidth, editBarHeight, Color::sidebar);
-        c->line(sidebarWidth, y, w, y, Color::line);
+        c->box(sidebarWidth, y, w - sidebarWidth, editBarHeight, colors->sidebar);
+        c->line(sidebarWidth, y, w, y, colors->line);
         const auto now = std::chrono::steady_clock::now();
         const auto status = pixelFormatDeadline_ > now ?
             L"Reverting in " + std::to_wstring(std::chrono::ceil<std::chrono::seconds>(pixelFormatDeadline_ - now).count()) + L" s" :
@@ -749,7 +765,7 @@ void App::drawEditBar(const Canvas* c) {
             settingsRefreshPending_ ? L"Refresh pending · edits kept" :
             displayPage() && draft_.size() == 1 && draft_.contains(L"display-gamma") ? L"Gamma change pending" : L"Unapplied changes";
         c->text(status, sidebarWidth + 26, y, w - sidebarWidth - 277, editBarHeight, Face::label,
-                draft_.empty() ? Color::muted : Color::accent);
+                draft_.empty() ? colors->muted : colors->accent);
         return;
     }
     if (pixelFormatPreview_) {
@@ -1074,7 +1090,7 @@ LRESULT CALLBACK App::editProc(HWND window, UINT msg, WPARAM w, LPARAM l, UINT_P
         if (HDC dc = GetWindowDC(window)) {
             ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
             FillRect(dc, &frame, app.editBackground_);
-            HBRUSH border = CreateSolidBrush(GetFocus() == window ? Color::accent : Color::line);
+            HBRUSH border = CreateSolidBrush(GetFocus() == window ? colors->accent : colors->controlBorder);
             FrameRect(dc, &frame, border);
             DeleteObject(border);
             ReleaseDC(window, dc);
@@ -1093,7 +1109,7 @@ LRESULT CALLBACK App::editProc(HWND window, UINT msg, WPARAM w, LPARAM l, UINT_P
             r.left += app.px(8);
             r.right -= app.px(8);
             const auto before = SelectObject(dc, app.fonts_[static_cast<size_t>(Face::secondary)]);
-            SetTextColor(dc, Color::subtle);
+            SetTextColor(dc, colors->subtle);
             SetBkMode(dc, TRANSPARENT);
             DrawTextW(dc, cue, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(dc, before);
@@ -1167,23 +1183,23 @@ LRESULT App::drawTrackbar(NMHDR& header) {
     SendMessageW(track, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
     const PaintBuffer buffer(draw.hdc, r.right, r.bottom);
     Canvas canvas{buffer.dc(), dpi_, &fonts_};
-    canvas.box(0, 0, dp(r.right) + 1, dp(r.bottom) + 1, Color::panel);
+    canvas.box(0, 0, dp(r.right) + 1, dp(r.bottom) + 1, colors->panel);
     const int position = (thumb.left + thumb.right) / 2, y = r.bottom / 2;
     const bool enabled = IsWindowEnabled(track) != FALSE;
     {
         using namespace Gdiplus;
         Graphics graphics(buffer.dc());
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        Pen rail(smoothColor(Color::line), static_cast<REAL>(px(4)));
+        Pen rail(smoothColor(colors->sliderRail), static_cast<REAL>(px(4)));
         rail.SetStartCap(LineCapRound);
         rail.SetEndCap(LineCapRound);
         graphics.DrawLine(&rail, channel.left + 1, y, channel.right - 1, y);
         if (enabled) {
-            rail.SetColor(smoothColor(Color::accent));
+            rail.SetColor(smoothColor(colors->accent));
             graphics.DrawLine(&rail, channel.left + 1, y, position, y);
         }
         const int radius = px(8);
-        SolidBrush handle(smoothColor(enabled ? Color::accent : Color::subtle));
+        SolidBrush handle(smoothColor(enabled ? colors->accent : colors->subtle));
         graphics.FillEllipse(&handle, position - radius, y - radius, 2 * radius, 2 * radius);
     }
     if (enabled && keyboardFocus_ && GetFocus() == track)
@@ -1204,7 +1220,7 @@ void App::choose(HWND anchor, const std::vector<std::wstring>& items, int curren
 #endif
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    HBRUSH background = CreateSolidBrush(Color::panel);
+    HBRUSH background = CreateSolidBrush(colors->panel);
     MENUINFO menuInfo{sizeof(menuInfo)};
     menuInfo.fMask = MIM_BACKGROUND | MIM_STYLE;
     menuInfo.hbrBack = background;
@@ -1251,10 +1267,10 @@ void App::drawMenuItem(const DRAWITEMSTRUCT& item) {
     const int x = dp(rect.left), y = dp(rect.top), w = dp(rect.right) - x, h = dp(rect.bottom) - y;
     const Canvas canvas{item.hDC, dpi_, &fonts_};
     const bool highlighted = (item.itemState & ODS_SELECTED) != 0;
-    canvas.box(x, y, w, h, highlighted ? Color::raised : Color::panel);
-    if (item.itemState & ODS_CHECKED) canvas.icon(Glyph::check, x + 11, y + (h - 17) / 2, 17, Color::accent);
+    canvas.box(x, y, w, h, highlighted ? colors->menuHover : colors->panel);
+    if (item.itemState & ODS_CHECKED) canvas.icon(Glyph::check, x + 11, y + (h - 17) / 2, 17, colors->accent);
     if (const auto* text = reinterpret_cast<const std::wstring*>(item.itemData))
-        canvas.text(*text, x + 36, y, w - 45, h, Face::label, Color::text);
+        canvas.text(*text, x + 36, y, w - 45, h, Face::label, colors->text);
 }
 
 void App::drawButton(DRAWITEMSTRUCT& item) {
@@ -1268,7 +1284,7 @@ void App::drawButton(DRAWITEMSTRUCT& item) {
     const bool tab = c.style == Style::tab || c.style == Style::activeTab;
     const bool toggle = c.style == Style::toggle || c.style == Style::toggleOn;
     const bool active = c.style == Style::toggleOn;
-    const COLORREF bg = GetParent(c.hwnd) == hwnd_ ? Color::sidebar : Color::panel;
+    const COLORREF bg = GetParent(c.hwnd) == hwnd_ ? colors->sidebar : colors->panel;
     POINT cursor{};
     GetCursorPos(&cursor);
     ScreenToClient(c.hwnd, &cursor);
@@ -1276,34 +1292,34 @@ void App::drawButton(DRAWITEMSTRUCT& item) {
     const int w = dp(item.rcItem.right), h = dp(item.rcItem.bottom);
     const PaintBuffer buffer(item.hDC, item.rcItem.right, item.rcItem.bottom);
     Canvas paint{buffer.dc(), dpi_, &fonts_};
-    paint.box(0, 0, w + 1, h + 1, nav ? bg : (tab ? Color::background : bg));
-    COLORREF fill = disabled ? Color::panel : Color::raised;
-    COLORREF fg = disabled ? Color::subtle : Color::text;
+    paint.box(0, 0, w + 1, h + 1, nav ? bg : (tab ? colors->background : bg));
+    COLORREF fill = disabled ? colors->disabledFill : colors->raised;
+    COLORREF fg = disabled ? colors->subtle : colors->text;
     if (c.style == Style::accent && !disabled) {
-        fill = Color::accent;
-        fg = Color::background;
+        fill = colors->accent;
+        fg = colors->accentText;
     }
     if (nav || tab) {
-        fill = selected ? Color::fill : (nav ? Color::sidebar : Color::background);
-        fg = selected ? RGB(255, 162, 150) : Color::muted;
+        fill = selected ? colors->fill : (nav ? colors->sidebar : colors->background);
+        fg = selected ? colors->selectedText : colors->muted;
     }
-    if (over) fill = blend(fill, Color::text, pressed ? 3 : 10);
+    if (over) fill = blend(fill, colors->text, pressed ? 3 : 10);
     if (toggle) {
         const bool accented = active && !disabled;
-        const auto knob = accented ? Color::accent : (over ? Color::text : Color::muted);
+        const auto knob = accented ? colors->switchThumb : (over ? colors->text : colors->muted);
         smoothSwitch(buffer.dc(), item.rcItem.right, item.rcItem.bottom, px(24), active,
-                     accented ? Color::fill : fill, accented ? Color::accent : Color::line, knob);
+                     accented ? colors->switchFill : fill, accented ? colors->accent : colors->controlBorder, knob);
     } else if (isPresetAction(c.style)) {
         if (over) {
-            const auto hover = blend(bg, Color::text, pressed ? 6 : 12);
+            const auto hover = blend(bg, colors->text, pressed ? 6 : 12);
             paint.panel(1, 1, w - 2, h - 2, hover, hover, 8);
         }
         constexpr int size = 18;
         paint.icon(c.style == Style::clearValue ? Glyph::close : Glyph::plus,
-                   (w - size) / 2, (h - size) / 2, size, over ? Color::text : disabled ? Color::subtle : Color::muted);
+                   (w - size) / 2, (h - size) / 2, size, over ? colors->text : disabled ? colors->subtle : colors->muted);
     } else {
-        paint.panel(0, 0, w, h, fill, nav || tab || c.style == Style::accent ? fill : Color::line, nav ? 12 : 9);
-        if (selected && nav) paint.box(0, 10, 3, h - 20, Color::accent);
+        paint.panel(0, 0, w, h, fill, nav || tab || c.style == Style::accent ? fill : colors->controlBorder, nav ? 12 : 9);
+        if (selected && nav) paint.box(0, 10, 3, h - 20, colors->accent);
         const auto label = windowText(c.hwnd);
         const int padding = w < 40 ? 4 : w < 100 ? 8 : 10;
         const int size = nav ? 20 : w < 100 ? 14 : 16;
@@ -2098,6 +2114,7 @@ void App::savePreferences(bool reset) {
         prefs_ = readPreferences(localFile(L"preferences.atdata"), &preferencesUnreadable_);
         notify(L"Could not save preferences.");
     }
+    applyTheme();
     updateTimer();
     sync(false);
 }

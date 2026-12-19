@@ -2,6 +2,12 @@
 
 These notes record internal builds before and after the initial RedOverDrive 0.1 release. Version numbers in the validation sections identify the builds used for testing.
 
+## Changes leading to 0.5
+
+The interface supports a saved light theme and groups related settings into compact cards across graphics, display, and tuning pages. Existing preference formats remain readable. Game metadata edits preserve legacy graphics presets, and failed transactions retain confirmed changes for restoration retries on the original GPU. Chill presets reject a minimum above the maximum when edited.
+
+The Release build passed all ten CTest suites, including simulated theme preferences, partial graphics restoration, and game launch checks. Hardware detection was checked read-only on an RX 7800 XT. Physical display behavior and live driver writes were not exercised in this pass.
+
 ## Changes leading to 0.4
 
 Game Profiles group dependent values under their controlling feature. Enabling or including an active feature saves its readable options with it. Removing the feature clears the group. The launch tests verify that dependent values are applied before the game starts, including an Off toggle that the driver hides while its parent mode is inactive. Restoration verifies the dependents before resetting their parent and supports retrying a partially completed restore.

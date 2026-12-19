@@ -1,20 +1,22 @@
-# RedOverDrive 0.4
+# RedOverDrive 0.5
 
-This portable Windows x64 release improves Game Profiles, graphics restoration, and the layout at higher display scaling.
+Portable Windows x64 release with a light appearance, clearer settings groups, and improved game preset recovery.
 
 ## What's new
 
-- **Grouped game presets.** A feature has one include or remove action. Enabling Radeon Chill in a profile includes both readable FPS limits, and you can edit them directly beneath the switch. The same layout applies to other features with dependent controls.
-- **Preset application and restoration.** RedOverDrive enables a required mode before applying saved values that the driver hides while that mode is inactive. During restoration, it verifies the dependent values before returning their controlling feature to its previous mode.
-- **High-DPI layout.** The graphics preset actions move above the help text on short windows. Dependent rows use less vertical space, and sliders stack below their values in narrower windows.
-- **Radeon Chill diagnostics.** Global Graphics warns when Frame Rate Target Control can limit the configured Chill range. [Pull request #2](https://github.com/nmd-113/RedOverDrive/pull/2)
+- **Light theme.** Switch between light and dark in **System / Settings → Preferences**. The app remembers your choice.
+- **Grouped settings.** Related graphics, display, and tuning controls use compact cards. Dependent options remain beside their controlling feature.
+- **Game preset fixes.** Editing game details preserves legacy graphics values. Chill presets reject an edited minimum above the maximum.
+- **Partial recovery.** If a graphics transaction fails after confirmed changes, **Restore Previous Graphics** can retry restoration on the original GPU.
 
-## Update from 0.3
+## Update from 0.4
 
-Close RedOverDrive, extract `RedOverDrive-0.4-win-x64.zip`, and open `RedOverDrive.exe`. The app reads your existing preferences, game profiles, and recovery files. If you use `--portable`, keep your `Data` folder beside the new executable.
+Close RedOverDrive, extract `RedOverDrive-0.5-win-x64.zip` and open `RedOverDrive.exe`. Existing preferences and game profiles are retained. For a portable installation, keep the existing `Data` folder beside the new executable.
 
 ## Compatibility and checks
 
-GPU controls require a compatible AMD driver with ADLX. The selected GPU and driver determine which settings are available. Game presets apply to the selected GPU while active. Automatic restoration uses Windows to track the game process.
+Windows 10 or 11 x64 and a compatible AMD driver with ADLX are required for GPU controls. Available controls depend on the driver, GPU and display. Game presets apply GPU-wide settings to the selected adapter.
 
-Local, Steam, and Epic profiles were checked at simulated 150% and 200% Windows scaling. Grouped preset saving, launch, and restoration were verified with a simulated AMD driver. The portable build also detected an RX 7800 XT in a read-only startup check.
+All ten Release CTest suites passed, including simulated theme preferences and game restoration. An RX 7800 XT was checked with a read-only hardware probe. Live driver writes and physical multi-monitor or DPI behavior were not tested in this release pass.
+
+[Previous releases](https://github.com/nmd-113/RedOverDrive/releases)

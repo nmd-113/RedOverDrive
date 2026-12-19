@@ -298,6 +298,21 @@ struct Operation {
     Snapshot snapshot;
     std::wstring message;
     bool applied{};
+    std::vector<Change> residualGraphics;
 };
+
+// Only retain attempted graphics writes that a fresh read confirms on the original GPU.
+inline std::vector<Change> verifiedGraphicsResidual(const Snapshot& snapshot, std::wstring_view gpu,
+                                                    std::span<const Change> attempted) {
+    std::vector<Change> residual;
+    if (gpu.empty() || snapshot.gpu != gpu) return residual;
+    for (const auto& change : attempted) {
+        const auto field = std::ranges::find(snapshot.fields, change.key, &Field::key);
+        if (change.expected != change.value && field != snapshot.fields.end() && field->group == Group::graphics &&
+            !field->readOnly && !field->systemWide && field->value == change.value && field->accepts(change.expected))
+            residual.push_back(change);
+    }
+    return residual;
+}
 
 } // namespace at

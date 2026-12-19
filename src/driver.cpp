@@ -1559,6 +1559,7 @@ Operation Driver::Impl::apply(const Edits& edits) {
     bool scalingOffVerified = false, checkRsr = false;
     std::set<std::wstring> seen;
     std::vector<Write> writes;
+    std::vector<Change> attemptedGraphics;
     std::map<std::wstring, int> targets;
     std::map<std::wstring, int> originals;
     std::set<std::wstring> mayBecomeUnreadable;
@@ -1577,6 +1578,12 @@ Operation Driver::Impl::apply(const Edits& edits) {
             }};
         if (binding.set) {
             write.apply = [set = binding.set, after] { return resultCode(set(after)); };
+            if (field.group == Group::graphics && before != after) {
+                write.apply = [set = binding.set, change = Change{field.key, before, after}, &attemptedGraphics] {
+                    attemptedGraphics.push_back(change);
+                    return resultCode(set(change.value));
+                };
+            }
             if (field.accepts(before)) write.undo = [set = binding.set, before] { return resultCode(set(before)); };
         }
         return write;
@@ -1892,7 +1899,9 @@ Operation Driver::Impl::apply(const Edits& edits) {
             result.message += L" A separate recovery snapshot was saved.";
         }
     }
-    return {std::move(updated), std::move(result.message), result.applied};
+    auto residual = !result.applied && !result.restored ?
+        verifiedGraphicsResidual(updated, edits.gpu, attemptedGraphics) : std::vector<Change>{};
+    return {std::move(updated), std::move(result.message), result.applied, std::move(residual)};
 }
 
 Operation Driver::Impl::resetShaderCache(const std::wstring& gpu, const std::wstring& display) {

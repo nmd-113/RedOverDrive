@@ -19,6 +19,7 @@ struct Preferences {
     bool scanSteamOnOpen{true};
     StartPage startPage{};
     std::wstring preferredGpu;
+    bool lightTheme{};
 };
 
 struct GameGraphicsProfile {

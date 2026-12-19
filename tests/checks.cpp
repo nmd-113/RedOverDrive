@@ -213,6 +213,39 @@ bool profileChecks(const at::fs::path& dir) {
     passed &= check(writeText(preferences, L"\uFEFFAT-PREFS-3\n1500 1 0 0 1 0\nno-quotes\n") &&
         at::readPreferences(preferences, &unreadable).preferredGpu.empty() && unreadable,
         "Invalid GPU preference was accepted");
+    passed &= check(writeText(preferences, L"\uFEFFAT-PREFS-2\n3000 0 1 1 0 2\n") &&
+        !at::readPreferences(preferences, &unreadable).lightTheme && !unreadable,
+        "v2 preferences did not default to dark theme");
+    passed &= check(writeText(preferences, L"\uFEFFAT-PREFS-3\n3000 0 1 1 0 2\n\"GPU-B\"\n") &&
+        !at::readPreferences(preferences, &unreadable).lightTheme && !unreadable,
+        "v3 preferences did not default to dark theme");
+    auto light = perGpu;
+    light.lightTheme = true;
+    passed &= check(at::writePreferences(preferences, light), "Could not save light theme");
+    const auto lightRead = at::readPreferences(preferences, &unreadable);
+    passed &= check(!unreadable && lightRead.lightTheme && lightRead.preferredGpu == light.preferredGpu &&
+        lightRead.intervalMs == light.intervalMs && lightRead.monitorHome == light.monitorHome &&
+        lightRead.maximize == light.maximize && lightRead.pauseInBackground == light.pauseInBackground &&
+        lightRead.scanSteamOnOpen == light.scanSteamOnOpen && lightRead.startPage == light.startPage,
+        "Light theme preferences did not round-trip");
+    light.preferredGpu.clear();
+    passed &= check(at::writePreferences(preferences, light) &&
+        at::readPreferences(preferences, &unreadable).lightTheme && !unreadable,
+        "Light theme without a GPU preference did not round-trip");
+    auto dark = lightRead;
+    dark.lightTheme = false;
+    passed &= check(at::writePreferences(preferences, dark), "Could not save dark theme");
+    const auto darkRead = at::readPreferences(preferences, &unreadable);
+    passed &= check(!unreadable && !darkRead.lightTheme && darkRead.preferredGpu == perGpu.preferredGpu,
+        "Switching back to dark theme lost the GPU preference");
+    for (const auto* invalidTheme : {L"\uFEFFAT-PREFS-4\n1500 1 0 0 1 0 2\n\"GPU\"\n",
+                                L"\uFEFFAT-PREFS-4\n1500 1 0 0 1 0\n\"GPU\"\n",
+                                L"\uFEFFAT-PREFS-4\n1500 1 0 0 1 0 1\nGPU\n",
+                                L"\uFEFFAT-PREFS-4\n1500 1 0 0 1 0 1\n\"GPU\" extra\n"}) {
+        passed &= check(writeText(preferences, invalidTheme) &&
+            !at::readPreferences(preferences, &unreadable).lightTheme && unreadable,
+            "Invalid v4 theme preferences were accepted");
+    }
     const auto games = dir / L"games";
     const std::vector<at::Game> library{{L"Game \"One\"", L"C:\\Games\\One.exe", L"Ține minte", 123, false, L"-width 1920"},
                                        {L"Steam Game", L"1234", L"", 0, true}};
@@ -436,6 +469,22 @@ bool transactionChecks() {
         99, [] { return true; }, [] { return true; }, [] { return false; });
     passed &= check(!freshRollbackMismatch.applied && !freshRollbackMismatch.restored &&
         freshRollbackMismatch.attempted && a == 1, "Fresh rollback mismatch was accepted");
+    at::Snapshot partial;
+    partial.gpu = L"adapter-a";
+    partial.fields = {
+        {L"chill", L"Chill", L"", at::Group::graphics, {0, 1, 1}, 0, true},
+        {L"chill-min", L"Minimum FPS", L"", at::Group::graphics, {30, 120, 1}, 61},
+        {L"chill-max", L"Maximum FPS", L"", at::Group::graphics, {30, 120, 1}},
+        {L"boost", L"Boost", L"", at::Group::graphics, {0, 1, 1}, 1, true}
+    };
+    const std::array attemptedGraphics{
+        at::Change{L"chill", 1, 0}, at::Change{L"chill-min", 50, 60}, at::Change{L"chill-max", 100, 110}
+    };
+    const auto remaining = at::verifiedGraphicsResidual(partial, L"adapter-a", attemptedGraphics);
+    passed &= check(remaining.size() == 1 && remaining.front().key == L"chill" &&
+        remaining.front().expected == 1 && remaining.front().value == 0 &&
+        at::verifiedGraphicsResidual(partial, L"adapter-b", attemptedGraphics).empty(),
+        "Partial graphics recovery accepted unattempted, mismatched, unreadable, or wrong-GPU writes");
     passed &= check(at::gpuModel(L"PCI\\VEN_1002&DEV_747E\\6&1") == L"PCI\\VEN_1002&DEV_747E" &&
         at::gpuModel(L"other") == L"other", "GPU identity normalization failed");
     at::Device first{L"slot-a@1", L"identical-model", L"Same Radeon"}, second{L"slot-b@2", L"identical-model", L"Same Radeon"};

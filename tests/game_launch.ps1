@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Application, [Parameter(Mandatory)][string]$Output,
       [string]$Scenario = '*', [switch]$PixelTests, [switch]$SettingsEvents, [switch]$MultiGpuTests,
-      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests, [switch]$ProfileEditTests)
+      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests, [switch]$ProfileEditTests, [switch]$ThemeTests)
 $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force (Join-Path $Output ([guid]::NewGuid().ToString('N')))).FullName
 Add-Type -TypeDefinition @'
@@ -23,6 +23,8 @@ public static class UiCheck {
     [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -81,6 +83,113 @@ function WaitForButton([string]$name) {
         Start-Sleep -Milliseconds 40
     } while ($wait.ElapsedMilliseconds -lt 4000)
     throw "Expected button: $name"
+}
+
+if ($ThemeTests) {
+    if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
+        throw 'Theme tests require the simulated-driver executable'
+    }
+    $null = [UiCheck]::SetProcessDpiAwarenessContext([IntPtr](-4))
+    Add-Type -AssemblyName System.Drawing
+    $data = (New-Item -ItemType Directory -Path (Join-Path $root 'Data')).FullName
+    $app = Join-Path $root 'RedOverDrive.exe'
+    Copy-Item -LiteralPath $Application -Destination $app
+    New-Item -ItemType File -Path (Join-Path $data 'profile-editor-fixture') | Out-Null
+    $preferences = Join-Path $data 'preferences.atdata'
+    [IO.File]::WriteAllLines($preferences, @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
+    [IO.File]::WriteAllLines((Join-Path $data 'games.atdata'), @('AT-GAMES-3','1',
+        '0 0 "Theme fixture" "C:/Fixture/Game.exe" "" "" 1 "fixture-model" "Fixture GPU" 3 chill 1 chill-min 60 chill-max 140'), [Text.Encoding]::Unicode)
+
+    function StartThemeApp {
+        $script:p = Start-Process -FilePath $app -ArgumentList '--portable' -PassThru
+        $script:main = [IntPtr]::Zero
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $p.Refresh()
+            $script:main = $p.MainWindowHandle
+            if ($main -ne [IntPtr]::Zero -and [UiCheck]::Button($main, 'Refresh') -ne [IntPtr]::Zero) { return }
+            Start-Sleep -Milliseconds 50
+        } while (!$p.HasExited -and $wait.ElapsedMilliseconds -lt 6000)
+        throw 'Theme fixture did not open'
+    }
+    function CloseThemeApp {
+        if ($p -and !$p.HasExited) {
+            $null = [UiCheck]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+            if (!$p.WaitForExit(6000)) { Stop-Process -Id $p.Id; throw 'Theme fixture did not close' }
+        }
+    }
+    function SelectAppearance {
+        Button 'System / Settings'
+        Button 'Preferences'
+    }
+    function CaptureTheme([bool]$light, [string]$name) {
+        $view = [UiCheck]::Control($main, 'RedOverDrive.Content', 'Page content', $true)
+        $window = New-Object UiCheck+Rect
+        $area = New-Object UiCheck+Rect
+        if ($view -eq [IntPtr]::Zero -or ![UiCheck]::GetWindowRect($main, [ref]$window) -or
+            ![UiCheck]::GetWindowRect($view, [ref]$area)) { throw 'Could not measure the theme fixture' }
+        $bitmap = [Drawing.Bitmap]::new($window.Right - $window.Left, $window.Bottom - $window.Top)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc = $graphics.GetHdc()
+            try {
+                if (![UiCheck]::PrintWindow($main, $dc, 2)) { throw 'Could not capture the theme fixture' }
+            } finally { $graphics.ReleaseHdc($dc) }
+            $pixel = $bitmap.GetPixel($area.Left - $window.Left + 3, $area.Top - $window.Top + 3)
+            $expected = if ($light) { '243,244,246' } else { '17,18,22' }
+            if ("$($pixel.R),$($pixel.G),$($pixel.B)" -ne $expected) {
+                throw "Theme paint mismatch for $($name): expected $expected"
+            }
+            $bitmap.Save((Join-Path $root "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
+        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+    function AssertTheme([bool]$light, [string]$name) {
+        $caption = 'Light theme ' + $(if ($light) { 'enabled' } else { 'disabled' })
+        $null = WaitForButton $caption
+        CaptureTheme $light $name
+    }
+    try {
+        StartThemeApp
+        SelectAppearance
+        AssertTheme $false 'legacy-dark'
+        Button 'Light theme disabled'
+        AssertTheme $true 'enabled-light'
+        if ([IO.File]::ReadAllLines($preferences)[0] -ne 'AT-PREFS-4') { throw 'Light theme was not persisted' }
+        Button 'Home'
+        CaptureTheme $true 'light-home'
+        Button 'Gaming'
+        Button 'Global Graphics'
+        Button 'Advanced Settings'
+        CaptureTheme $true 'light-graphics'
+        Button 'Game Library'
+        Button 'Profile'
+        Button 'Advanced Settings'
+        CaptureTheme $true 'light-profile'
+        Button 'Display Settings'
+        Button 'Color Settings'
+        CaptureTheme $true 'light-display'
+        Button 'Performance'
+        Button 'Tuning'
+        CaptureTheme $true 'light-tuning'
+        Button 'Smart Technology'
+        CaptureTheme $true 'light-smart'
+        CloseThemeApp
+        StartThemeApp
+        SelectAppearance
+        AssertTheme $true 'restart-light'
+        Button 'Light theme enabled'
+        AssertTheme $false 'disabled-dark'
+        CloseThemeApp
+        StartThemeApp
+        SelectAppearance
+        AssertTheme $false 'restart-dark'
+        Button 'Light theme disabled'
+        Button 'Reset Preferences'
+        AssertTheme $false 'reset-dark'
+        if (Test-Path -LiteralPath (Join-Path $data 'writes.txt')) { throw 'Theme changes unexpectedly wrote driver settings' }
+        'PASS light theme painting, persistence across restart, return to dark, and reset'
+    } finally { CloseThemeApp }
+    return
 }
 
 if ($ShaderCacheTests) {
@@ -243,7 +352,7 @@ if ($ProfileEditTests) {
     New-Item -ItemType File -Path (Join-Path $data 'profile-editor-fixture') | Out-Null
     [IO.File]::WriteAllLines((Join-Path $data 'preferences.atdata'), @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
     $library = Join-Path $data 'games.atdata'
-    $entry = '0 0 "Test game" ' + (Quote-Field $game) + ' "" "" 1 "fixture-model" "Fixture GPU" 2 boost 1 boost-resolution 55'
+    $entry = '0 0 "Test game" ' + (Quote-Field $game) + ' "" "" 1 "fixture-model" "Fixture GPU" 3 boost 1 boost-resolution 55 chill-min 50'
     [IO.File]::WriteAllLines($library, @('AT-GAMES-3','1',$entry), [Text.Encoding]::Unicode)
 
     function AssertProfileValue([string]$field, [bool]$included, [bool]$dirty, [bool]$enabled = $true) {
@@ -316,6 +425,36 @@ if ($ProfileEditTests) {
         } while ($main -eq [IntPtr]::Zero -and !$p.HasExited -and $wait.ElapsedMilliseconds -lt 6000)
         if ($main -eq [IntPtr]::Zero) { throw 'No window for the game profile editor fixture' }
         Button 'Profile'
+
+        # A legacy preset could save one child while inheriting its parent and siblings.
+        Button 'Game Details'
+        $nameEdit = [UiCheck]::Control($main, 'Edit', 'Test game', $false)
+        if ($nameEdit -eq [IntPtr]::Zero) { throw 'Missing profile name edit' }
+        $null = [UiCheck]::SetText($nameEdit, 0xC, [IntPtr]::Zero, 'Renamed game')
+        Button 'Save Profile'
+        $line = [IO.File]::ReadAllLines($library)[-1]
+        if ($line -notmatch ' chill-min 50( |$)' -or $line -match ' chill(-max)? ') {
+            throw 'Saving a name silently changed the legacy graphics preset'
+        }
+        ClickRowStep '50' '+'
+        Button 'Save Profile'
+        $line = [IO.File]::ReadAllLines($library)[-1]
+        if ($line -notmatch ' chill 1( |$)' -or $line -notmatch ' chill-min 51( |$)' -or $line -notmatch ' chill-max 140( |$)') {
+            throw 'Editing a legacy group did not include its active parent and both limits'
+        }
+        $minEdit = [UiCheck]::Control($main, 'Edit', '51', $false)
+        if ($minEdit -eq [IntPtr]::Zero) { throw 'Missing Chill minimum editor' }
+        $null = [UiCheck]::SetText($minEdit, 0xC, [IntPtr]::Zero, '141')
+        Button 'Save Profile'
+        AssertDraftState $true 'Chill minimum above maximum was rejected' 'Save Profile'
+        if ([IO.File]::ReadAllLines($library)[-1] -ne $line) { throw 'An invalid Chill range was saved' }
+        $null = [UiCheck]::SetText($minEdit, 0xC, [IntPtr]::Zero, '51')
+        AssertDraftState $false 'Invalid Chill range reverted' 'Save Profile'
+        Button 'Clear Radeon Chill from preset'
+        Button 'Save Profile'
+        if ([IO.File]::ReadAllLines($library)[-1] -match ' chill(-min|-max)? ') {
+            throw 'Clearing the legacy group left a dependent override'
+        }
 
         # A previously inherited toggle becomes included only while it differs from the GPU.
         $null = AssertProfileValue 'Radeon Chill' $false $false
@@ -731,7 +870,8 @@ public static class LauncherFixture {
     return
 }
 function Smoke($name, $preset, [bool]$profileButton, $expectedTrace, [bool]$mustLaunch,
-               [switch]$MissingExecutableAtLaunch, [switch]$RestoreAtExit, [switch]$Gog) {
+               [switch]$MissingExecutableAtLaunch, [switch]$RestoreAtExit, [switch]$Gog,
+               [switch]$PartialFailure, [switch]$PartialRestore) {
     if ($PixelTests -or $SettingsEvents -or $MultiGpuTests -or $ShaderCacheTests -or $name -notlike $Scenario) { return }
     $folder = Join-Path $root ($name + '-' + $PID)
     $data = (New-Item -ItemType Directory -Force (Join-Path $folder 'Data')).FullName
@@ -742,6 +882,8 @@ function Smoke($name, $preset, [bool]$profileButton, $expectedTrace, [bool]$must
     if ($MissingExecutableAtLaunch) {
         $null = New-Item -ItemType File -Path (Join-Path $data 'remove-game-before-launch')
     }
+    $failAfterWrite = Join-Path $data 'fail-graphics-after-write'
+    if ($PartialFailure) { New-Item -ItemType File -Path $failAfterWrite | Out-Null }
     $library = Join-Path $data 'games.atdata'
     $launch = Join-Path $data 'launched.txt'
     $trace = Join-Path $data 'writes.txt'
@@ -812,6 +954,24 @@ function Smoke($name, $preset, [bool]$profileButton, $expectedTrace, [bool]$must
             if ([IO.File]::ReadAllText($library) -notmatch '0 0 "Test game"') { throw "$name recorded a blocked launch" }
         }
         $finalTrace = if ($RestoreAtExit) { $expectedTrace + 'aa-mode 0|' } else { $expectedTrace }
+        if ($PartialFailure) {
+            $null = WaitForButton 'Restore Previous Graphics'
+            Remove-Item -LiteralPath $failAfterWrite
+            Button 'Restore Previous Graphics'
+            $null = WaitForButton 'Refresh'
+            $finalTrace += 'chill 1|'
+        }
+        if ($PartialRestore) {
+            New-Item -ItemType File -Path $failAfterWrite | Out-Null
+            Button 'Restore Previous Graphics'
+            $null = WaitForButton 'Refresh'
+            $partial = [IO.File]::ReadAllText($trace) -replace '\r?\n','|'
+            if ($partial -ne ($expectedTrace + 'aa-level 1|')) { throw "Unexpected partial restore: $partial" }
+            Remove-Item -LiteralPath $failAfterWrite
+            Button 'Restore Previous Graphics'
+            $null = WaitForButton 'Refresh'
+            $finalTrace += 'aa-level 1|aa-mode 0|'
+        }
         $wait.Restart()
         do {
             $writes = if (Test-Path -LiteralPath $trace) { ([IO.File]::ReadAllText($trace) -replace '\r?\n','|') } else { '' }
@@ -840,6 +1000,8 @@ Smoke 'matching-setting' '1 "fixture-model" "Fixture GPU" 1 aa-mode 0' $false ''
 Smoke 'invalid-setting' '1 "fixture-model" "Fixture GPU" 2 aa-mode 1 aa-level 10' $false '' $false
 Smoke 'wrong-gpu' '1 "other-model" "Other GPU" 1 aa-mode 1' $false '' $false
 Smoke 'driver-rejection-rollback' '1 "fixture-model" "Fixture GPU" 2 aa-mode 1 aa-level 4' $true 'aa-mode 1|rejected aa-level 4|aa-mode 0|' $false
+Smoke 'recover-confirmed-partial-preset' '1 "fixture-model" "Fixture GPU" 1 chill 0' $true 'chill 0|' $false -PartialFailure
+Smoke 'retry-confirmed-partial-restore' '1 "fixture-model" "Fixture GPU" 2 aa-mode 1 aa-level 2' $true 'aa-mode 1|aa-level 2|' $true -PartialRestore
 Smoke 'deferred-parent-with-conflict' '1 "fixture-model" "Fixture GPU" 3 chill 0 boost 1 boost-resolution 70' $false 'boost 1|chill 0|boost-resolution 70|' $true
 Smoke 'launch-rejection-rollback' '1 "fixture-model" "Fixture GPU" 1 aa-mode 1' $true 'aa-mode 1|aa-mode 0|' $false -MissingExecutableAtLaunch
 Smoke 'restore-on-direct-game-exit' '1 "fixture-model" "Fixture GPU" 1 aa-mode 1' $true 'aa-mode 1|' $true -RestoreAtExit

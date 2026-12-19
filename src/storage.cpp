@@ -224,7 +224,7 @@ Preferences readPreferences(const fs::path& file, bool* unreadable) {
     std::wstring header;
     Preferences prefs;
     if (!(in >> header >> prefs.intervalMs >> prefs.monitorHome >> prefs.maximize) ||
-        (header != L"AT-PREFS-1" && header != L"AT-PREFS-2" && header != L"AT-PREFS-3") ||
+        (header != L"AT-PREFS-1" && header != L"AT-PREFS-2" && header != L"AT-PREFS-3" && header != L"AT-PREFS-4") ||
         (prefs.intervalMs != 1000 && prefs.intervalMs != 1500 && prefs.intervalMs != 3000 && prefs.intervalMs != 5000))
         return {};
     if (header != L"AT-PREFS-1") {
@@ -233,7 +233,8 @@ Preferences readPreferences(const fs::path& file, bool* unreadable) {
             page < 0 || page > static_cast<int>(StartPage::settings)) return {};
         prefs.startPage = static_cast<StartPage>(page);
     }
-    if (header == L"AT-PREFS-3") {
+    if (header == L"AT-PREFS-4" && !(in >> prefs.lightTheme)) return {};
+    if (header == L"AT-PREFS-3" || header == L"AT-PREFS-4") {
         in >> std::ws;
         if (in.peek() != L'"' || !(in >> std::quoted(prefs.preferredGpu)) || prefs.preferredGpu.size() >= MAX_DEVICE_ID_LEN ||
             std::ranges::any_of(prefs.preferredGpu, [](wchar_t c) { return c < L' ' || c == L'\x7f'; })) return {};
@@ -248,10 +249,12 @@ bool writePreferences(const fs::path& file, const Preferences& prefs) {
     std::wostringstream out;
     if (prefs.preferredGpu.size() >= MAX_DEVICE_ID_LEN ||
         std::ranges::any_of(prefs.preferredGpu, [](wchar_t c) { return c < L' ' || c == L'\x7f'; })) return false;
-    out << (prefs.preferredGpu.empty() ? L"\uFEFFAT-PREFS-2\n" : L"\uFEFFAT-PREFS-3\n") << prefs.intervalMs <<
+    out << (prefs.lightTheme ? L"\uFEFFAT-PREFS-4\n" : prefs.preferredGpu.empty() ? L"\uFEFFAT-PREFS-2\n" : L"\uFEFFAT-PREFS-3\n") << prefs.intervalMs <<
         L' ' << prefs.monitorHome << L' ' << prefs.maximize << L' ' << prefs.pauseInBackground << L' ' <<
-        prefs.scanSteamOnOpen << L' ' << static_cast<int>(prefs.startPage) << L'\n';
-    if (!prefs.preferredGpu.empty()) out << std::quoted(prefs.preferredGpu) << L'\n';
+        prefs.scanSteamOnOpen << L' ' << static_cast<int>(prefs.startPage);
+    if (prefs.lightTheme) out << L' ' << prefs.lightTheme;
+    out << L'\n';
+    if (prefs.lightTheme || !prefs.preferredGpu.empty()) out << std::quoted(prefs.preferredGpu) << L'\n';
     return atomicWrite(file, out.str());
 }
 
