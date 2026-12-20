@@ -438,6 +438,7 @@ void App::discoverGames(bool allStores) {
                 if (!message.empty()) message += L" ";
                 message += std::to_wstring(changes.added) + (allStores ? L" new games found." : L" new Steam games found.");
             }
+            if (changes.skippedAtCapacity) message += L" The library limit of 1,000 games was reached.";
             if (changes.relocated) message += L" Updated " + std::to_wstring(changes.relocated) + L" moved games.";
             if (saved && removed) message += L" Removed the Steamworks system entry.";
             notify(saved ? std::move(message) : L"Could not save library.");
@@ -453,6 +454,7 @@ void App::addGame() {
     if (_wcsicmp(file->extension().c_str(), L".exe") != 0) { notify(L"Choose a Windows executable."); return; }
     GameId id{file->wstring(), false};
     if (findGame(id)) { showGameProfile(id); notify(L"This game is already in your library."); return; }
+    if (games_.size() >= 1000) { notify(L"The library limit of 1,000 games was reached."); return; }
     games_.push_back({file->stem().wstring(), id.target, L"", 0, false});
     if (!writeLibrary(localFile(L"games.atdata"), games_)) {
         games_.pop_back();
@@ -722,7 +724,8 @@ Operation App::restoreGameGraphics(Driver& driver, std::vector<Edits>& applied) 
 }
 
 void App::restorePreviousGameGraphics(bool automatic) {
-    if (busy_ || gameGraphicsRestore_.empty() || !draft_.empty()) return;
+    if (busy_ || gameGraphicsRestore_.empty() || !draft_.empty() ||
+        (automatic && (choosing_ || !IsWindowEnabled(hwnd_)))) return;
     if (!automatic && snapshot_.gpu != gameGraphicsRestore_.back().gpu) {
         notify(L"Select the GPU used by the game preset before restoring.");
         return;
@@ -977,7 +980,7 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
     }
     button(L"game-details-link", L"Game Details", margin + w - 224, headerY + 13, 112, 32,
         [this, target = y] { jumpToSection(target); }, Style::normal);
-    constexpr int metadataHeight = 318;
+    const int metadataHeight = game.steam ? 275 : 318;
     const int columnWidth = (w - 50) / 2;
     if (c) {
         c->panel(margin, y, w, metadataHeight);
@@ -1002,7 +1005,8 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
     const auto& trackingOverride = stagedTracking == draft_.end() ? game.trackedExecutable : stagedTracking->second;
     const auto trackingPath = trackingOverride.empty() ? (game.steam ? std::wstring{} : path) : trackingOverride;
     if (game.usesLauncher()) {
-        button(L"game-track-exe", L"Choose Game Executable", margin + 18, y + 148, 193, 34,
+        const int executableY = game.steam ? 105 : 148;
+        button(L"game-track-exe", L"Choose Game Executable", margin + 18, y + executableY, 193, 34,
             [this, id] { changeGameExecutable(id); }, Style::normal, !busy_ && !libraryUnreadable_, Glyph::folder);
         if (!game.steam && !trackingOverride.empty()) {
             button(L"game-default-track-exe", L"Use Launcher Default", margin + 218, y + 148, 172, 34,
@@ -1013,16 +1017,17 @@ int App::gameProfile(const Canvas* c, const Game& game, int y, int w) {
                 }, Style::normal, !busy_ && !libraryUnreadable_);
         }
         if (c) c->text(trackingPath.empty() ? L"Choose the executable that keeps running while you play." : trackingPath,
-            margin + 18, y + 184, w - 36, 24, Face::secondary, colors->muted, DT_PATH_ELLIPSIS);
+            margin + 18, y + executableY + 36, w - 36, 24, Face::secondary, colors->muted, DT_PATH_ELLIPSIS);
     }
     const auto stagedRestore = draft_.find(L"game-edit/restore-on-exit");
     const bool restoreBaseline = !draft_.contains(L"game-edit/executable") && game.restoreGraphicsOnExit;
     const bool restoreOnExit = stagedRestore == draft_.end() ? restoreBaseline : stagedRestore->second == L"1";
-    const int restoreY = game.usesLauncher() ? 211 : 199;
+    const int restoreY = game.steam ? 168 : game.usesLauncher() ? 211 : 199;
     if (c) {
         c->text(game.usesLauncher() ? L"Restore graphics when the game exits" : L"Restore graphics when this executable exits",
                 margin + 18, y + restoreY + 3, w - 94, 24, Face::label);
-        c->text(L"Keep RedOverDrive open until the game exits.", margin + 18, y + restoreY + 28, w - 36,
+        c->text(trackingPath.empty() ? L"Choose the game executable to enable this option." :
+            L"Keep RedOverDrive open until the game exits.", margin + 18, y + restoreY + 28, w - 36,
                 24, Face::secondary, colors->muted);
     }
     button(L"game-restore-on-exit", restoreOnExit ? L"Restore graphics on exit enabled" : L"Restore graphics on exit disabled",
@@ -1066,8 +1071,6 @@ void App::resetShaderCache() {
 int App::gaming(const Canvas* c, int width) {
     const int w = width - margin * 2;
     int y = title(c, L"Gaming", width);
-    button(L"gaming-display", L"Display Settings", margin + w - 140, y, 140, 36,
-        [this] { navigate(Page::settings, 1); }, Style::normal, true, Glyph::monitor);
     y = tabs(c, gameProfilePage() ? std::vector<std::wstring>{L"Game Library", L"Global Graphics", L"Game Profile"} :
         std::vector<std::wstring>{L"Game Library", L"Global Graphics"}, y, width);
     if (!gameGraphicsRestore_.empty()) {
@@ -1109,8 +1112,17 @@ int App::gaming(const Canvas* c, int width) {
     }
     if (gameProfilePage())
         if (const auto index = findGame(*selectedGame_)) return gameProfile(c, games_[*index], y, w);
-    if (c) c->text(searchingGames_ ? L"Scanning games…" : std::to_wstring(games_.size()) +
-        (games_.size() == 1 ? L" game" : L" games"), margin, y, w - 265, 36, Face::label, colors->muted);
+    const auto contains = [&](const std::wstring& value) {
+        return !value.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+            value.c_str(), static_cast<int>(value.size()), gameSearch_.c_str(), static_cast<int>(gameSearch_.size()),
+            nullptr, nullptr, nullptr, 0) >= 0;
+    };
+    const auto matches = [&](const Game& game) {
+        return gameSearch_.empty() || contains(game.name) || contains(game.target) || contains(game.trackedExecutable);
+    };
+    const auto count = std::to_wstring(games_.size()) + (games_.size() == 1 ? L" game" : L" games");
+    const auto gameCount = gameSearch_.empty() ? count : std::to_wstring(std::ranges::count_if(games_, matches)) + L" of " + count;
+    if (c) c->text(searchingGames_ ? L"Scanning games…" : gameCount, margin, y, w - 265, 36, Face::label, colors->muted);
     button(L"scan-games", L"Scan Games", margin + w - 250, y, 122, 36, [this] { discoverGames(true); },
         Style::normal, !searchingGames_ && !libraryUnreadable_, Glyph::search);
     button(L"add-game", L"Add Game", margin + w - 116, y, 116, 36,
@@ -1126,23 +1138,18 @@ int App::gaming(const Canvas* c, int width) {
         }
         return y + 143;
     }
-    if (c) c->text(L"Search games", margin, y, 105, 30, Face::label, colors->muted);
-    edit(L"game-search", L"Search by title or executable", gameSearch_, margin + 104, y, w - 194);
-    button(L"clear-game-search", L"Clear", margin + w - 80, y, 80, 30, [this] {
+    if (c) c->text(L"Search games", margin, y, 96, 30, Face::label, colors->muted);
+    edit(L"game-search", L"Search by title or executable", gameSearch_, margin + 104, y, w - 142);
+    button(L"clear-game-search", L"Clear search", margin + w - 30, y, 30, 30, [this] {
         gameSearch_.clear();
         sync(false);
         if (const auto search = controls_.find(L"game-search"); search != controls_.end()) SetFocus(search->second.hwnd);
-    }, Style::normal, !gameSearch_.empty());
+    }, Style::iconButton, !gameSearch_.empty(), Glyph::close);
     y += 46;
-    const auto contains = [&](const std::wstring& value) {
-        return !value.empty() && FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
-            value.c_str(), static_cast<int>(value.size()), gameSearch_.c_str(), static_cast<int>(gameSearch_.size()),
-            nullptr, nullptr, nullptr, 0) >= 0;
-    };
     bool any = false;
     for (size_t i = 0; i < games_.size(); ++i) {
         const auto& game = games_[i];
-        if (!gameSearch_.empty() && !contains(game.name) && !contains(game.target)) continue;
+        if (!matches(game)) continue;
         any = true;
         if (c && y + 72 >= scroll_ && y <= scroll_ + viewportHeight_) {
             c->panel(margin, y, w, 65);

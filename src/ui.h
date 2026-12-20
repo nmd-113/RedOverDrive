@@ -163,7 +163,7 @@ private:
     void slider(const Field& field, const std::wstring& key, const std::wstring& value, std::optional<int> original,
                 int x, int y, int w, bool enabled);
     HWND control(std::wstring key, const wchar_t* type, DWORD style, int x, int y, int w, int h);
-    void choose(HWND anchor, const std::vector<std::wstring>& items, int current, std::function<void(size_t)> change);
+    void choose(HWND anchor, std::vector<std::wstring> items, int current, std::function<void(size_t)> change);
     void navigate(Page page, int tab = 0, DisplaySection section = DisplaySection::controls);
     bool leaveDraft();
     void refresh(bool reconnect = false, std::wstring gpu = {}, std::wstring display = {}, bool automatic = false);

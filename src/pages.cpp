@@ -132,21 +132,19 @@ int App::home(const Canvas* c, int width) {
     int y = title(c, L"Home", width);
     const auto* gpu = device();
     if (c) {
-        c->panel(margin, y, w, 113, colors->heroFill, colors->heroBorder, 14);
-        c->box(margin + 1, y + 21, 3, 70, colors->accent);
+        c->panel(margin, y, w, 92, colors->heroFill, colors->heroBorder, 14);
+        c->box(margin + 1, y + 15, 3, 62, colors->accent);
         c->text(gpu ? gpu->name : (busy_ ? L"Detecting GPU…" : L"No AMD GPU detected"),
-                margin + 20, y + 19, w - 207, 42, w < 780 ? Face::section : Face::metric);
+                margin + 20, y + 10, w - 40, 42, w < 780 ? Face::section : Face::metric);
         std::wstring info = busy_ ? L"Reading driver information" : L"Refresh to check for compatible hardware";
         if (gpu) {
             info = gpu->memoryMb ? number(gpu->memoryMb / 1024.0, gpu->memoryMb % 1024 ? 1 : 0) + L" GB " + gpu->memoryType
                                  : L"Memory information unavailable";
             if (!gpu->driver.empty()) info += L"   •   " + gpu->driver;
         }
-        c->text(info, margin + 20, y + 65, w - 207, 24, Face::body, colors->muted);
+        c->text(info, margin + 20, y + 53, w - 40, 24, Face::body, colors->muted);
     }
-    button(L"overview-performance", L"Open Performance", margin + w - 179, y + 39, 160, 35,
-           [this] { navigate(Page::performance); }, Style::accent, true, Glyph::gauge);
-    y += 132;
+    y += 111;
     if (prefs_.monitorHome && (gpu || busy_)) {
         if (c) {
             c->text(L"Live metrics", margin, y, w, 28, Face::section);
@@ -157,29 +155,34 @@ int App::home(const Canvas* c, int width) {
         y += metricCards(c, {usage, temperature, clock, power}, margin, y, w) + 8;
     }
     const int left = (w - gap) / 2, right = w - left - gap, rx = margin + left + gap;
-    if (c) {
-        c->panel(margin, y, left, 211);
-        c->panel(rx, y, right, 211);
-        c->text(L"Graphics settings", margin + 18, y + 16, left - 36, 29, Face::section);
-        c->text(L"Recently launched", rx + 18, y + 16, right - 36, 29, Face::section);
-    }
     std::vector<const Game*> recent;
     for (const auto& game : games_) if (game.lastLaunch) recent.push_back(&game);
     std::ranges::stable_sort(recent, std::greater{}, &Game::lastLaunch);
-    if (c && recent.empty())
-        c->text(L"No games launched yet.", rx + 18, y + 53, right - 36, 33, Face::body, colors->muted);
-    for (size_t i = 0; i < std::min<size_t>(3, recent.size()); ++i) {
+    constexpr int rowStart = 52, rowHeight = 34, rowGap = 8, bottomPadding = 16;
+    constexpr int rowStep = rowHeight + rowGap;
+    const int recentCount = static_cast<int>(std::min<size_t>(3, recent.size()));
+    const int libraryY = y + rowStart + std::max(1, recentCount) * rowStep;
+    const int panelHeight = libraryY - y + rowHeight + bottomPadding;
+    if (c) {
+        c->panel(margin, y, left, panelHeight);
+        c->panel(rx, y, right, panelHeight);
+        c->text(L"Graphics settings", margin + 18, y + 16, left - 36, 29, Face::section);
+        c->text(L"Recently launched", rx + 18, y + 16, right - 36, 29, Face::section);
+        if (recent.empty())
+            c->text(L"No games launched yet.", rx + 18, y + rowStart, right - 36, rowHeight, Face::body, colors->muted);
+    }
+    for (int i = 0; i < recentCount; ++i) {
         const auto& game = *recent[i];
         const GameId id{game.target, game.steam};
-        button(L"recent/" + std::to_wstring(i), game.name, rx + 18, y + 49 + static_cast<int>(i) * 36,
-               right - 36, 32, [this, id] { showGameProfile(id); }, Style::list, !busy_);
+        button(L"recent/" + std::to_wstring(i), game.name, rx + 18, y + rowStart + i * rowStep,
+               right - 36, rowHeight, [this, id] { showGameProfile(id); }, Style::list, !busy_);
     }
-    button(L"overview-graphics", L"Global Graphics", margin + 18, y + 52, left - 36, 35,
+    button(L"overview-graphics", L"Global Graphics", margin + 18, y + rowStart, left - 36, rowHeight,
         [this] { navigate(Page::gaming, 1); }, Style::list, true, Glyph::sliders);
-    quickProfilesButton(margin + 18, y + 97, left - 36, true);
-    button(L"overview-library", L"Game Library", rx + 18, y + 163, 134, 34,
-        [this] { navigate(Page::gaming); }, Style::normal, true, Glyph::gamepad);
-    return y + 233;
+    quickProfilesButton(margin + 18, y + rowStart + rowStep, left - 36, true);
+    button(L"overview-library", L"Game Library", rx + 18, libraryY, right - 36, rowHeight,
+        [this] { navigate(Page::gaming); }, Style::list, true, Glyph::gamepad);
+    return y + panelHeight + 22;
 }
 
 void App::quickProfilesButton(int x, int y, int width, bool fromHome) {
@@ -248,7 +251,8 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
         hasSavedGameOptions(field.key, *profile));
     const auto presetHint = profile && (!related || (groupEditable && value.empty())) ?
         (included ? L"Included in preset" : L"Uses current GPU value") : L"";
-    const bool editable = !busy_ && groupEditable && (!tuning(field.group) || !snapshot_.tuningWriteBlocked) &&
+    const bool editable = !busy_ && groupEditable && (field.group != Group::display || device() != nullptr) &&
+        (!tuning(field.group) || !snapshot_.tuningWriteBlocked) &&
         (!dependency || (field.toggle && effective == L"1"));
     const bool separateSlider = w < 780 && hasSlider(field);
     const int label = x + 17;
@@ -258,8 +262,10 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
     const int hintWidth = w - 188;
     if (compactOption) y -= optionTrim / 2;
     const bool hasRequirement = !requirement.empty() && !repeatedRequirement;
+    // Reserve room only for rows that can show secondary information.
+    // The layout is independent of the draft and the current dependency state.
     const bool singleLine = field.value && !field.readOnly && (field.toggle || !field.options.empty()) &&
-        !hasRequirement && (profile ? related && !*presetHint : !pending && !field.systemWide && field.key != L"freesync");
+        !profile && field.dependency.parent.empty() && !field.systemWide && field.key != L"freesync";
     if (c) {
         c->text(field.name, label, y + (singleLine ? 17 : 8), labelWidth, 24, Face::label);
         if (!field.value) {
@@ -282,15 +288,16 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
             c->text(L"Status only", label, y + 31, hintWidth, 19, Face::secondary, colors->subtle);
         } else if (!field.options.empty()) {
             const auto hint = hasRequirement ? requirement : profile ? presetHint :
-                pending ? L"Pending" : field.systemWide ? L"Applies to all GPUs" : L"";
+                pending && !singleLine ? L"Pending" : field.systemWide ? L"Applies to all GPUs" : L"";
             c->text(hint, label, y + 31, labelWidth, 19, Face::secondary, pending && requirement.empty() ? colors->accent : colors->subtle);
         } else if (!field.toggle) {
             const auto& range = field.range;
-            const auto presetRange = std::to_wstring(range.minimum) + L"–" + std::to_wstring(range.maximum) + L" " + field.unit;
+            const auto unitSuffix = field.unit.empty() ? L"" : L" " + field.unit;
+            const auto presetRange = std::to_wstring(range.minimum) + L"–" + std::to_wstring(range.maximum) + unitSuffix;
             const auto detail = hasRequirement ? requirement : related && !*presetHint ? presetRange : profile ?
                 std::wstring(presetHint) + L"  ·  " + presetRange :
                 L"Driver range " + std::to_wstring(range.minimum) + L" to " + std::to_wstring(range.maximum) +
-                    L" " + field.unit + L"  ·  Step " + std::to_wstring(range.step);
+                    unitSuffix + L"  ·  Step " + std::to_wstring(range.step);
             c->text(detail, label, y + 31, labelWidth, 19, Face::secondary,
                     pending && requirement.empty() ? colors->accent : colors->subtle);
             c->text(field.unit, x + w - 50, y + 12, 41, 33, Face::secondary, colors->muted);
@@ -334,7 +341,7 @@ void App::settingRow(const Canvas* c, const Field& field, int x, int y, int w,
         button(controlKey, chosen ? field.options[*chosen] : L"Value unavailable",
                x + w - optionsWidth - 18, y + 13, optionsWidth, 34, [this, stageValue, controlKey, chosen, field] {
             choose(controls_.at(controlKey).hwnd, field.options, chosen ? static_cast<int>(*chosen) : -1,
-                   [this, stageValue, &field](size_t option) {
+                   [this, stageValue, field](size_t option) {
                 stageValue(std::to_wstring(field.optionValue(option)));
                 sync(false);
             });
@@ -635,12 +642,13 @@ int App::performance(const Canvas* c, int width) {
         choose(controls_.at(L"preset").hwnd, names, current, [this](size_t i) { preset(snapshot_.presets[i].first); });
     }, Style::normal, !busy_ && !snapshot_.tuningWriteBlocked && !snapshot_.presets.empty(), Glyph::chevronDown);
     button(L"factory", L"Reset to Factory", margin + w - 157, y + 22, 139, 33, [this] { preset(-1); }, Style::normal,
-           !busy_ && !snapshot_.tuningWriteBlocked && snapshot_.factory.has_value() && (!*snapshot_.factory || snapshot_.currentPreset ||
-                                                       snapshot_.automaticMode.value_or(0) != 0));
+           !busy_ && (snapshot_.autoTuningResetAvailable || (!snapshot_.tuningWriteBlocked && snapshot_.factory.has_value() &&
+               (!*snapshot_.factory || snapshot_.currentPreset || snapshot_.automaticMode.value_or(0) != 0))));
     if (c) {
         c->text(L"Auto Tuning", margin + 18, y + 82, w - 36, 27, Face::label);
         const wchar_t* detail = L"AMD automatically tunes the selected GPU.";
-        if (snapshot_.autoTuningPending) detail = snapshot_.tuningWriteBlocked
+        if (snapshot_.autoTuningResetAvailable) detail = L"Auto Tuning values unverified. Refresh or Reset to Factory.";
+        else if (snapshot_.autoTuningPending) detail = snapshot_.tuningWriteBlocked
             ? L"Waiting for the driver to confirm Auto Tuning. Select Refresh to check."
             : L"Auto Tuning is waiting for another GPU.";
         else if (std::ranges::none_of(snapshot_.autoTuningSupport, [](auto state) { return state == true; }))
@@ -735,7 +743,8 @@ int App::smart(const Canvas* c, int width) {
 }
 
 void App::displaySelector(const Display* d, int x, int y) {
-    button(L"display-select", L"Select Display", x, y, 147, 34, [this] {
+    if (snapshot_.displays.empty() || (d && snapshot_.displays.size() == 1)) return;
+    button(L"display-select", d ? d->name : L"Select Display", x, y, 200, 34, [this] {
         std::vector<std::wstring> names;
         int current = -1;
         for (const auto& screen : snapshot_.displays) {
@@ -748,7 +757,7 @@ void App::displaySelector(const Display* d, int x, int y) {
         choose(controls_.at(L"display-select").hwnd, names, current, [this](size_t i) {
             if (snapshot_.displays[i].key != snapshot_.display && leaveDraft()) refresh(false, {}, snapshot_.displays[i].key);
         });
-    }, Style::normal, !busy_ && d && snapshot_.displays.size() > 1, Glyph::chevronDown);
+    }, Style::normal, !busy_, Glyph::chevronDown);
 }
 
 int App::displayResolutions(const Canvas* c, int y, int w) {
@@ -762,7 +771,8 @@ int App::displayResolutions(const Canvas* c, int y, int w) {
     if (!available) {
         if (c) {
             c->text(L"Custom resolutions unavailable", margin + 18, y + 53, w - 36, 24, Face::label);
-            c->paragraph(snapshot_.customResolutionUnavailable.empty() ? L"Select an active AMD display." :
+            c->paragraph(snapshot_.customResolutionUnavailable.empty() ? (screen && screen->active() ?
+                L"The driver does not expose custom modes for this display." : L"Select an active AMD display.") :
                 snapshot_.customResolutionUnavailable, margin + 18, y + 83, w - 36, 34, Face::secondary, colors->muted);
         }
         button(L"custom-windows-display", L"Windows Display Settings", margin + 18, y + 116, 211, 33,
@@ -818,7 +828,7 @@ int App::displayGamma(const Canvas* c, int y, int w) {
     if (!state) {
         if (c) {
             c->text(L"Unavailable", margin + 18, y + 43, w - 36, 22, Face::label, colors->muted);
-            c->paragraph(snapshot_.displayGammaUnavailable.empty() ? L"Select an active AMD display." :
+            c->paragraph(snapshot_.displayGammaUnavailable.empty() ? L"The driver does not expose SDR gamma for this display." :
                 snapshot_.displayGammaUnavailable, margin + 18, y + 67, w - 36, 30, Face::secondary, colors->muted);
         }
         return y + 120;
@@ -861,7 +871,7 @@ int App::settings(const Canvas* c, int width) {
                [this] { navigate(Page::settings, 1, DisplaySection::controls); }, resolutions ? Style::tab : Style::activeTab);
         button(L"display-resolutions-tab", L"Resolutions", margin + 100, y, 116, 34,
                [this] { navigate(Page::settings, 1, DisplaySection::resolutions); }, resolutions ? Style::activeTab : Style::tab);
-        displaySelector(d, margin + w - 147, y);
+        displaySelector(d, margin + w - 200, y);
         y += 48;
         if (resolutions) return displayResolutions(c, y, w);
 
@@ -899,12 +909,12 @@ int App::settings(const Canvas* c, int width) {
             } else {
                 c->text(L"Windows can manage displays that ADLX does not expose.", margin + 18, y + 53, w - 36, 24, Face::body, colors->muted);
             }
-            c->text(name, margin + 18, y + 8, w - 199, 32, Face::section);
+            c->text(name, margin + 18, y + 8, w - 247, 32, Face::section);
         }
-        button(L"windows-display", L"Windows Settings", margin + w - 165, y + 9, 147, 31,
+        button(L"windows-display", L"Windows Display Settings", margin + w - 229, y + 9, 211, 31,
             [this] { openPath(L"ms-settings:display"); }, Style::normal, true, Glyph::monitor);
         y += d ? 128 : 113;
-        if (!d || !d->active()) return displayGamma(c, y, w) + 5;
+        if (!d || !d->active()) return y + 5;
 
         std::vector<const Field*> options, color;
         for (const auto& field : snapshot_.fields) if (field.group == Group::display) {
@@ -918,9 +928,14 @@ int App::settings(const Canvas* c, int width) {
         button(L"display-backup", L"Export Settings", margin + w - 270, y, 128, 33,
             [this] { exportSettings(Group::display); }, Style::normal, !busy_ && d->canConfigure(), Glyph::exportFile);
         button(L"display-restore", L"Review Backup", margin + w - 134, y, 134, 33,
-            [this] { importSettings(Group::display); }, Style::normal, !busy_ && d->canConfigure(), Glyph::importFile);
-        y = settingRows(c, options, y + 41, w);
-        button(L"display-color-link", L"Color Settings", margin + 224, displayTabsY, 122, 34,
+            [this] { importSettings(Group::display); }, Style::normal, !busy_ && device() && d->canConfigure(), Glyph::importFile);
+        y += 41;
+        if (!device()) {
+            if (c) c->text(L"Select a GPU to apply display options.", margin, y, w, 24, Face::secondary, colors->muted);
+            y += 30;
+        }
+        y = settingRows(c, options, y, w);
+        button(L"display-color-link", L"Color and output", margin + 224, displayTabsY, 144, 34,
                [this, target = y] { jumpToSection(target); }, Style::normal);
         if (c) c->text(L"Color and output", margin, y, w, 33, Face::section);
         y += 39;

@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Application, [Parameter(Mandatory)][string]$Output,
       [string]$Scenario = '*', [switch]$PixelTests, [switch]$SettingsEvents, [switch]$MultiGpuTests,
-      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests, [switch]$ProfileEditTests, [switch]$ThemeTests)
+      [switch]$ShaderCacheTests, [switch]$LauncherRestoreTests, [switch]$ProfileEditTests, [switch]$ThemeTests, [ValidateSet(0,144,192)][int]$LayoutDpi = 0, [ValidateRange(880,1600)][int]$LayoutWidth = 1100)
 $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force (Join-Path $Output ([guid]::NewGuid().ToString('N')))).FullName
 Add-Type -TypeDefinition @'
@@ -27,6 +27,7 @@ public static class UiCheck {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool EnableWindow(IntPtr window, bool enabled);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     public static IntPtr Button(IntPtr parent, string caption) { return Button(parent, caption, false); }
     public static IntPtr Button(IntPtr parent, string caption, bool includeDisabled) {
@@ -85,6 +86,21 @@ function WaitForButton([string]$name) {
     throw "Expected button: $name"
 }
 
+function SetFixtureDpi {
+    if (!$LayoutDpi) { return }
+    $width = [int]($LayoutWidth * $LayoutDpi / 96)
+    $height = [int](650 * $LayoutDpi / 96)
+    $null = [UiCheck]::SetProcessDpiAwarenessContext([IntPtr](-4))
+    if ([UiCheck]::SendMessage($main, 0x802A, [IntPtr]$LayoutDpi, [IntPtr]($width -bor ($height -shl 16))) -ne [IntPtr]1) {
+        throw 'DPI simulator was not handled'
+    }
+    $bounds = New-Object UiCheck+Rect
+    if (![UiCheck]::GetWindowRect($main, [ref]$bounds) -or
+        $bounds.Right - $bounds.Left -ne $width -or $bounds.Bottom - $bounds.Top -ne $height) {
+        throw "Unexpected fixture dimensions at $LayoutDpi DPI"
+    }
+}
+
 if ($ThemeTests) {
     if ([IO.Path]::GetFileName($Application) -ne 'RedOverDriveSimulated.exe') {
         throw 'Theme tests require the simulated-driver executable'
@@ -97,8 +113,9 @@ if ($ThemeTests) {
     New-Item -ItemType File -Path (Join-Path $data 'profile-editor-fixture') | Out-Null
     $preferences = Join-Path $data 'preferences.atdata'
     [IO.File]::WriteAllLines($preferences, @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
-    [IO.File]::WriteAllLines((Join-Path $data 'games.atdata'), @('AT-GAMES-3','1',
-        '0 0 "Theme fixture" "C:/Fixture/Game.exe" "" "" 1 "fixture-model" "Fixture GPU" 3 chill 1 chill-min 60 chill-max 140'), [Text.Encoding]::Unicode)
+    [IO.File]::WriteAllLines((Join-Path $data 'games.atdata'), @('AT-GAMES-6','2',
+        '0 0 "Theme fixture" "C:/Fixture/Game.exe" "" "" 1 "fixture-model" "Fixture GPU" 3 chill 1 chill-min 60 chill-max 140 0 0 "" ""',
+        '1 0 "Zulu Steam fixture" "123456789" "" "" 0 0 0 "" "C:/Fixture/ActualGameProcess.exe"'), [Text.Encoding]::Unicode)
 
     function StartThemeApp {
         $script:p = Start-Process -FilePath $app -ArgumentList '--portable' -PassThru
@@ -107,7 +124,7 @@ if ($ThemeTests) {
         do {
             $p.Refresh()
             $script:main = $p.MainWindowHandle
-            if ($main -ne [IntPtr]::Zero -and [UiCheck]::Button($main, 'Refresh') -ne [IntPtr]::Zero) { return }
+            if ($main -ne [IntPtr]::Zero -and [UiCheck]::Button($main, 'Refresh') -ne [IntPtr]::Zero) { SetFixtureDpi; return }
             Start-Sleep -Milliseconds 50
         } while (!$p.HasExited -and $wait.ElapsedMilliseconds -lt 6000)
         throw 'Theme fixture did not open'
@@ -143,6 +160,19 @@ if ($ThemeTests) {
             $bitmap.Save((Join-Path $root "$name.png"), [Drawing.Imaging.ImageFormat]::Png)
         } finally { $graphics.Dispose(); $bitmap.Dispose() }
     }
+    function AssertVisible([string]$caption) {
+        $control = [UiCheck]::Button($main, $caption, $true)
+        if ($control -eq [IntPtr]::Zero) { throw "Missing $caption" }
+        $bounds = New-Object UiCheck+Rect
+        $viewport = New-Object UiCheck+Rect
+        Start-Sleep -Milliseconds 100
+        if (![UiCheck]::GetWindowRect($control, [ref]$bounds) -or
+            ![UiCheck]::GetWindowRect([UiCheck]::GetParent($control), [ref]$viewport) -or
+            $bounds.Top -lt $viewport.Top -or $bounds.Bottom -gt $viewport.Bottom -or
+            $bounds.Left -lt $viewport.Left -or $bounds.Right -gt $viewport.Right) {
+            throw "$caption is not fully visible after navigation"
+        }
+    }
     function AssertTheme([bool]$light, [string]$name) {
         $caption = 'Light theme ' + $(if ($light) { 'enabled' } else { 'disabled' })
         $null = WaitForButton $caption
@@ -156,8 +186,57 @@ if ($ThemeTests) {
         AssertTheme $true 'enabled-light'
         if ([IO.File]::ReadAllLines($preferences)[0] -ne 'AT-PREFS-4') { throw 'Light theme was not persisted' }
         Button 'Home'
+        if ([UiCheck]::Button($main, 'Open Performance', $true) -ne [IntPtr]::Zero) {
+            throw 'Redundant Home performance shortcut is still visible'
+        }
+        $quick = New-Object UiCheck+Rect
+        $library = New-Object UiCheck+Rect
+        if (![UiCheck]::GetWindowRect((WaitForButton 'Quick Profiles'), [ref]$quick) -or
+            ![UiCheck]::GetWindowRect((WaitForButton 'Game Library'), [ref]$library) -or
+            [math]::Abs($quick.Top - $library.Top) -gt 1 -or
+            [math]::Abs($quick.Bottom - $library.Bottom) -gt 1) {
+            throw 'Home cards have inconsistent action alignment'
+        }
         CaptureTheme $true 'light-home'
         Button 'Gaming'
+        if ([UiCheck]::Button($main, 'Display Settings', $true) -ne [IntPtr]::Zero) {
+            throw 'Redundant gaming display shortcut is still visible'
+        }
+        $search = [UiCheck]::Control($main, 'Edit', '', $false)
+        if ($search -eq [IntPtr]::Zero) { throw 'Missing game search box' }
+        $null = [UiCheck]::SetText($search, 0xC, [IntPtr]::Zero, 'no matching game')
+        if ([UiCheck]::Button($main, 'Profile', $true) -ne [IntPtr]::Zero) {
+            throw 'Game search did not filter the list'
+        }
+        Button 'Clear search'
+        $null = WaitForButton 'Profile'
+        if ([UiCheck]::IsWindowEnabled([UiCheck]::Button($main, 'Clear search', $true))) {
+            throw 'Clear search should be disabled when the search is empty'
+        }
+        $searchRect = New-Object UiCheck+Rect
+        $clearRect = New-Object UiCheck+Rect
+        if (![UiCheck]::GetWindowRect($search, [ref]$searchRect) -or
+            ![UiCheck]::GetWindowRect([UiCheck]::Button($main, 'Clear search', $true), [ref]$clearRect) -or
+            $searchRect.Top -ne $clearRect.Top -or $searchRect.Bottom -ne $clearRect.Bottom -or
+            $clearRect.Left -le $searchRect.Right) {
+            throw 'Game search and Clear button are misaligned'
+        }
+        CaptureTheme $true 'light-library'
+        $null = [UiCheck]::SetText($search, 0xC, [IntPtr]::Zero, 'ActualGameProcess.exe')
+        Button 'Profile'
+        Button 'Game Details'
+        AssertVisible 'Choose Game Executable'
+        AssertVisible 'Remove Game'
+        $chooseRect = New-Object UiCheck+Rect
+        $removeRect = New-Object UiCheck+Rect
+        if (![UiCheck]::GetWindowRect((WaitForButton 'Choose Game Executable'), [ref]$chooseRect) -or
+            ![UiCheck]::GetWindowRect((WaitForButton 'Remove Game'), [ref]$removeRect) -or
+            [math]::Abs(($removeRect.Top - $chooseRect.Top) - 126 * ($chooseRect.Bottom - $chooseRect.Top) / 34.0) -gt 2) {
+            throw 'Steam metadata retains unnecessary spacing or overlaps its actions'
+        }
+        CaptureTheme $true 'light-steam-details'
+        Button 'Game Library'
+        if ([UiCheck]::IsWindowEnabled([UiCheck]::Button($main, 'Clear search', $true))) { Button 'Clear search' }
         Button 'Global Graphics'
         Button 'Advanced Settings'
         CaptureTheme $true 'light-graphics'
@@ -165,14 +244,26 @@ if ($ThemeTests) {
         Button 'Profile'
         Button 'Advanced Settings'
         CaptureTheme $true 'light-profile'
-        Button 'Display Settings'
-        Button 'Color Settings'
+        Button 'System / Settings'
+        Button 'Display'
+        if ([UiCheck]::Button($main, 'Select Display', $true) -ne [IntPtr]::Zero -or [UiCheck]::Button($main, 'Fixture Monitor', $true) -ne [IntPtr]::Zero) { throw 'Single-display fixture still shows an unnecessary selector' }
+        Button 'Color and output'
+        AssertVisible 'RGB 4:4:4 Full'
         CaptureTheme $true 'light-display'
+        Button 'Resolutions'
+        CaptureTheme $true 'light-resolutions'
         Button 'Performance'
+        Button 'Metrics'
+        CaptureTheme $true 'light-metrics'
         Button 'Tuning'
         CaptureTheme $true 'light-tuning'
+        Button 'Profiles'
+        CaptureTheme $true 'light-tuning-profiles'
         Button 'Smart Technology'
         CaptureTheme $true 'light-smart'
+        Button 'System / Settings'
+        Button 'System'
+        CaptureTheme $true 'light-system'
         CloseThemeApp
         StartThemeApp
         SelectAppearance
@@ -350,6 +441,7 @@ if ($ProfileEditTests) {
     Copy-Item -LiteralPath $Application -Destination $app
     Copy-Item -LiteralPath $fixture -Destination $game
     New-Item -ItemType File -Path (Join-Path $data 'profile-editor-fixture') | Out-Null
+    New-Item -ItemType File -Path (Join-Path $data 'fan-recovery-fixture') | Out-Null
     [IO.File]::WriteAllLines((Join-Path $data 'preferences.atdata'), @('AT-PREFS-2','1500 0 0 0 0 3'), [Text.Encoding]::Unicode)
     $library = Join-Path $data 'games.atdata'
     $entry = '0 0 "Test game" ' + (Quote-Field $game) + ' "" "" 1 "fixture-model" "Fixture GPU" 3 boost 1 boost-resolution 55 chill-min 50'
@@ -395,6 +487,63 @@ if ($ProfileEditTests) {
             }
         }
     }
+    function GetTitlePosition([string]$caption) {
+        Add-Type -AssemblyName System.Drawing
+        $null = [UiCheck]::SetProcessDpiAwarenessContext([IntPtr](-4))
+        $anchor = [UiCheck]::Button($main, $caption, $true)
+        if ($anchor -eq [IntPtr]::Zero) { throw "Missing title anchor $caption" }
+        $view = [UiCheck]::GetParent($anchor)
+        $row = New-Object UiCheck+Rect
+        $area = New-Object UiCheck+Rect
+        $window = New-Object UiCheck+Rect
+        if (![UiCheck]::GetWindowRect($view, [ref]$area) -or
+            ![UiCheck]::GetWindowRect($main, [ref]$window)) { throw 'Could not measure title fixture' }
+        for ($i = 0; $i -lt 100; $i++) {
+            if (![UiCheck]::GetWindowRect($anchor, [ref]$row)) { throw "Could not measure $caption" }
+            $scale = ($row.Bottom - $row.Top) / 34.0
+            if ($row.Top - 12*$scale -ge $area.Top -and $row.Bottom + 8*$scale -le $area.Bottom) { break }
+            $direction = if ($row.Top -lt $area.Top + 12*$scale) { 0 } else { 1 }
+            $null = [UiCheck]::SendMessage($view, 0x115, [IntPtr]$direction, [IntPtr]::Zero)
+        }
+        if ($i -eq 100) { throw "Could not reveal $caption" }
+        $bitmap = [Drawing.Bitmap]::new($window.Right - $window.Left, $window.Bottom - $window.Top)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc = $graphics.GetHdc()
+            try {
+                if (![UiCheck]::PrintWindow($main, $dc, 2)) { throw "Could not capture $caption" }
+            } finally { $graphics.ReleaseHdc($dc) }
+            $left = $area.Left - $window.Left + [int](43*$scale)
+            $top = $row.Top - $window.Top
+            $lines = @(for ($y = -[int](8*$scale); $y -lt [int](30*$scale); $y++) {
+                $count = 0
+                for ($x = $left; $x -lt $left + [int](130*$scale); $x++) {
+                    $pixel = $bitmap.GetPixel($x, $top + $y)
+                    if ($pixel.R -gt 210 -and $pixel.G -gt 210 -and $pixel.B -gt 210) { $count++ }
+                }
+                if ($count) { $y }
+            })
+            if (!$lines.Count) { throw "Could not locate painted title for $caption" }
+            return [pscustomobject]@{
+                First = $lines[0]
+                Last = $lines[-1]
+                Height = $row.Bottom - $row.Top
+            }
+        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+    function AssertTitlePosition([string]$caption, $expected) {
+        $actual = GetTitlePosition $caption
+        if ([math]::Abs($actual.First - $expected.First) -gt 1 -or
+            [math]::Abs($actual.Last - $expected.Last) -gt 1) {
+            throw "Title moved for $caption"
+        }
+    }
+    function AssertCenteredTitle($position, [string]$caption) {
+        $center = ($position.First + $position.Last) / 2.0
+        if ([math]::Abs($center - $position.Height / 2.0) -gt 3 * $position.Height / 34.0) {
+            throw "Title is not centered for $caption"
+        }
+    }
     function TestNumericReversion([string]$field, [string]$baseline, [string]$changed, [string]$equivalent, [string]$submit = 'Apply') {
         $slider = [UiCheck]::Control($main, 'msctls_trackbar32', $field, $false)
         if ($slider -eq [IntPtr]::Zero) { throw "Missing slider for $field" }
@@ -424,6 +573,7 @@ if ($ProfileEditTests) {
             $main = $p.MainWindowHandle
         } while ($main -eq [IntPtr]::Zero -and !$p.HasExited -and $wait.ElapsedMilliseconds -lt 6000)
         if ($main -eq [IntPtr]::Zero) { throw 'No window for the game profile editor fixture' }
+        SetFixtureDpi
         Button 'Profile'
 
         # A legacy preset could save one child while inheriting its parent and siblings.
@@ -472,15 +622,18 @@ if ($ProfileEditTests) {
         $null = AssertRelatedControl $chillMax $false
 
         # A readable slider under an inherited Off toggle follows the toggle automatically.
+        $relatedTitlePosition = GetTitlePosition 'Sharpen Desktop disabled'
         Button 'Radeon Image Sharpening disabled'
         $null = AssertProfileValue 'Radeon Image Sharpening' $true $true
         $null = AssertRelatedControl 'Image sharpening strength' $true
         $null = AssertRelatedControl 'Sharpen Desktop' $true 'Button' 'Sharpen Desktop disabled'
+        AssertTitlePosition 'Sharpen Desktop disabled' $relatedTitlePosition
         ClickRowStep '70' '+'
         Button 'Radeon Image Sharpening enabled'
         $null = AssertProfileValue 'Radeon Image Sharpening' $false $false
         $null = AssertRelatedControl 'Image sharpening strength' $false
         $null = AssertRelatedControl 'Sharpen Desktop' $false 'Button' 'Sharpen Desktop disabled'
+        AssertTitlePosition 'Sharpen Desktop disabled' $relatedTitlePosition
 
         # Editing a saved override back to its saved value keeps membership and clears the draft.
         $null = AssertProfileValue 'Radeon Boost' $true $false
@@ -584,24 +737,36 @@ if ($ProfileEditTests) {
 
         Button 'Global Graphics'
         AssertDraftState $false 'Global Graphics initial state'
+        $titlePosition = GetTitlePosition 'Radeon Chill enabled'
+        AssertCenteredTitle $titlePosition 'Radeon Chill'
         Button 'Radeon Chill enabled'
         AssertDraftState $true 'Global Graphics toggle changed'
+        AssertTitlePosition 'Radeon Chill disabled' $titlePosition
         Button 'Radeon Chill disabled'
         AssertDraftState $false 'Global Graphics toggle restored'
+        AssertTitlePosition 'Radeon Chill enabled' $titlePosition
         TestNumericReversion 'Chill minimum frame rate' '50' '51' '050'
         Button 'Advanced Settings'
+        $titlePosition = GetTitlePosition 'Use application settings'
+        AssertCenteredTitle $titlePosition 'Anti-aliasing mode'
         ChooseMenuItem 'Use application settings' 1 2
         AssertDraftState $true 'Global Graphics dropdown changed'
+        AssertTitlePosition 'Override application settings' $titlePosition
         ChooseMenuItem 'Override application settings' 0 2
         AssertDraftState $false 'Global Graphics dropdown restored'
+        AssertTitlePosition 'Use application settings' $titlePosition
 
-        Button 'Display Settings'
+        Button 'System / Settings'
+        Button 'Display'
         AssertDraftState $false 'Display initial state'
+        $titlePosition = GetTitlePosition 'AMD FreeSync enabled'
         Button 'AMD FreeSync enabled'
         AssertDraftState $true 'Display toggle changed'
+        AssertTitlePosition 'AMD FreeSync disabled' $titlePosition
         Button 'AMD FreeSync disabled'
         AssertDraftState $false 'Display toggle restored'
-        Button 'Color Settings'
+        AssertTitlePosition 'AMD FreeSync enabled' $titlePosition
+        Button 'Color and output'
         TestNumericReversion 'Color brightness' '17' '18' '017'
         $gamma = [UiCheck]::Control($main, 'Edit', '', $false)
         if ($gamma -eq [IntPtr]::Zero) { throw 'Missing gamma textbox' }
@@ -620,6 +785,13 @@ if ($ProfileEditTests) {
         AssertDraftState $true 'Fan point changed'
         $null = [UiCheck]::SetText($fan, 0xC, [IntPtr]::Zero, '075')
         AssertDraftState $false 'Fan point restored with equivalent numeric text'
+        Button 'Profiles'
+        ChooseMenuItem 'Load Recovery' 0 1
+        AssertDraftState $true 'Imported changed fan point'
+        $fan = [UiCheck]::Control($main, 'Edit', '76', $false)
+        if ($fan -eq [IntPtr]::Zero) { throw 'Recovered fan temperature was not staged' }
+        $null = [UiCheck]::SetText($fan, 0xC, [IntPtr]::Zero, '75')
+        AssertDraftState $false 'Reverted the only changed fan point after loading recovery'
         if (Test-Path -LiteralPath (Join-Path $data 'writes.txt')) { throw 'Profile editing unexpectedly applied driver settings' }
         'PASS game profile reversion, one action per group, saved Chill limits, grouped row alignment, and unavailable controls'
         'PASS Global Graphics, Display, gamma, Tuning and fan curve baseline reversion'
@@ -842,7 +1014,15 @@ public static class LauncherFixture {
             if ([IO.File]::ReadAllText($trace) -replace '\r?\n','|' -ne 'aa-mode 1|') {
                 throw "$name restored while the game was running"
             }
-            [IO.File]::WriteAllText((Join-Path $data 'exit-game'), '')
+            # Win32 modal dialogs disable their owner. Restoration must wait until it is enabled again.
+            $null = [UiCheck]::EnableWindow($main, $false)
+            try {
+                [IO.File]::WriteAllText((Join-Path $data 'exit-game'), '')
+                Start-Sleep -Milliseconds 4000
+                if ([IO.File]::ReadAllText($trace) -replace '\r?\n','|' -ne 'aa-mode 1|') {
+                    throw "$name restored while a modal UI was open"
+                }
+            } finally { $null = [UiCheck]::EnableWindow($main, $true) }
             WaitForFixture {
                 ([IO.File]::ReadAllText($trace) -replace '\r?\n','|') -eq 'aa-mode 1|aa-mode 0|'
             } "$name graphics were not restored after the real game process exited"
@@ -1026,7 +1206,7 @@ function PixelFormat([string]$name, [string]$decision, [string]$expected) {
         if ($main -eq [IntPtr]::Zero) { throw "No window for $name" }
         Button 'System / Settings'
         Button 'Display'
-        Button 'Color Settings'
+        Button 'Color and output'
         ChooseMenuItem 'RGB 4:4:4 Full' 1 2
         $wait.Restart()
         while ([UiCheck]::Button($main, 'Keep Format') -eq [IntPtr]::Zero -and $wait.ElapsedMilliseconds -lt 5000) {

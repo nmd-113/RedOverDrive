@@ -1,4 +1,5 @@
 #include "driver.h"
+#include "storage.h"
 
 #include <windows.h>
 #include <atomic>
@@ -56,6 +57,8 @@ public:
 Driver::Driver(bool disabled, std::filesystem::path data, std::function<void()> settingsChanged)
     : impl_(std::make_unique<Impl>()) {
     impl_->data = std::move(data);
+    if (std::filesystem::exists(impl_->data / L"fan-recovery-fixture"))
+        writeProfile(recoveryFile(impl_->data, L"fixture-recovery"), Profile{L"fixture-model", {}, {{30, 20}, {76, 80}}});
     impl_->multiGpu = std::filesystem::exists(impl_->data / L"multi-gpu");
     if (impl_->multiGpu) {
         impl_->first.chill = 0;
@@ -92,6 +95,7 @@ Snapshot Driver::refresh(const std::wstring& key, const std::wstring&, bool reco
     first.instance = L"PCI\\VEN_1002&DEV_0001\\FIXTURE-A";
     first.location = L"PCI bus 3, device 0, function 0";
     first.kind = GpuKind::discrete;
+    if (std::filesystem::exists(impl_->data / L"fan-recovery-fixture")) first.recoveryKey = L"fixture-recovery";
     snapshot.devices.push_back(std::move(first));
     if (impl_->multiGpu && !std::filesystem::exists(impl_->data / L"remove-fixture-b")) {
         Device second{impl_->secondKey, L"fixture-model", L"Fixture GPU"};

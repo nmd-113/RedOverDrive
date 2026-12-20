@@ -163,6 +163,12 @@ struct Display {
     bool canConfigure() const { return active() && !identity.empty(); }
 };
 
+inline bool sameVerifiedDisplayTarget(const Display& baseline, const Display& current) {
+    return baseline.canConfigure() && current.canConfigure() && !baseline.gpu.empty() &&
+        baseline.key == current.key && baseline.gpu == current.gpu && baseline.identity == current.identity &&
+        (baseline.colorTarget.empty() || baseline.colorTarget == current.colorTarget);
+}
+
 inline bool sameDisplayOutput(const Display& baseline, const Display& current) {
     return (baseline.pixelFormat.empty() || baseline.pixelFormat == current.pixelFormat) &&
         (!baseline.hdcp || baseline.hdcp == current.hdcp) &&
@@ -222,7 +228,7 @@ struct Snapshot {
     std::optional<int> automaticMode;
     std::optional<bool> factory;
     std::array<std::optional<bool>, autoTuningModes.size()> autoTuningSupport;
-    bool tuningReadbackReady{}, autoTuningPending{}, tuningWriteBlocked{};
+    bool tuningReadbackReady{}, autoTuningPending{}, tuningWriteBlocked{}, autoTuningResetAvailable{};
     std::optional<unsigned> systemRamMb;
     bool customResolutionsSupported{};
     std::vector<CustomResolution> customResolutions;

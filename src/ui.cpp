@@ -74,6 +74,10 @@ bool isPresetAction(Style style) {
     return style == Style::includeValue || style == Style::clearValue;
 }
 
+bool hasButtonTooltip(Style style, std::wstring_view label) {
+    return isPresetAction(style) || (style == Style::iconButton && label.size() > 1);
+}
+
 class PaintBuffer {
 public:
     PaintBuffer(HDC target, int width, int height) : target_(target) {
@@ -464,6 +468,17 @@ LRESULT CALLBACK App::windowProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         app->updateTimer();
         app->updateHardwareRefreshTimer();
         return 0;
+#ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
+    case WM_APP + 42: {
+        // Exercise the real DPI change handler in the simulated-driver UI tests.
+        RECT suggested{};
+        GetWindowRect(hwnd, &suggested);
+        suggested.right = suggested.left + LOWORD(l);
+        suggested.bottom = suggested.top + HIWORD(l);
+        SendMessageW(hwnd, WM_DPICHANGED, MAKELONG(w, w), reinterpret_cast<LPARAM>(&suggested));
+        return 1;
+    }
+#endif
     case WM_DPICHANGED: {
         app->dpi_ = HIWORD(w);
         app->fonts();
@@ -746,7 +761,7 @@ bool App::canSubmitEdits() const {
     const auto* screen = display();
     if (!screen || !screen->canConfigure()) return false;
     if (resolutionsPage()) return snapshot_.customResolutionsSupported && customResolutionDraft().has_value();
-    return std::ranges::any_of(draft_, [](const auto& entry) { return entry.first.starts_with(L"value/"); });
+    return device() && std::ranges::any_of(draft_, [](const auto& entry) { return entry.first.starts_with(L"value/"); });
 }
 
 void App::drawEditBar(const Canvas* c) {
@@ -848,7 +863,7 @@ void App::sync(bool shell, bool scrollingList) {
     shellLayout_ = building_ = false;
     for (auto it = controls_.begin(); it != controls_.end();) {
         if (!it->second.seen) {
-            if (isPresetAction(it->second.style)) setButtonTooltip(it->second.hwnd, false);
+            if (hasButtonTooltip(it->second.style, windowText(it->second.hwnd))) setButtonTooltip(it->second.hwnd, false);
             DestroyWindow(it->second.hwnd);
             it = controls_.erase(it);
         } else ++it;
@@ -868,7 +883,11 @@ void App::scroll(int value) {
 
 void App::jumpToSection(int y) {
     scroll(y - 12);
-    if (!keyboardFocus_) return;
+    if (!keyboardFocus_) {
+        // Release focus from the shortcut so its queued visibility check cannot undo this jump.
+        SetFocus(viewport_);
+        return;
+    }
     const Control* first = nullptr;
     for (const auto& [key, control] : controls_) {
         const auto& bounds = control.bounds;
@@ -1017,11 +1036,13 @@ void App::button(std::wstring key, std::wstring label, int x, int y, int w, int 
     if (!building_) return;
     if (HWND window = control(key, L"BUTTON", BS_OWNERDRAW, x, y, w, h)) {
         auto& c = controls_.at(key);
-        if (isPresetAction(c.style) != isPresetAction(style)) setButtonTooltip(window, isPresetAction(style));
+        const auto previousLabel = windowText(window);
+        const bool tooltip = hasButtonTooltip(style, label);
+        if (hasButtonTooltip(c.style, previousLabel) != tooltip) setButtonTooltip(window, tooltip);
         c.action = std::move(action);
         c.style = style;
         c.glyph = glyph;
-        if (windowText(window) != label) SetWindowTextW(window, label.c_str());
+        if (previousLabel != label) SetWindowTextW(window, label.c_str());
         EnableWindow(window, enabled);
         InvalidateRect(window, nullptr, FALSE);
     }
@@ -1208,7 +1229,7 @@ LRESULT App::drawTrackbar(NMHDR& header) {
     return CDRF_SKIPDEFAULT;
 }
 
-void App::choose(HWND anchor, const std::vector<std::wstring>& items, int current, std::function<void(size_t)> change) {
+void App::choose(HWND anchor, std::vector<std::wstring> items, int current, std::function<void(size_t)> change) {
     if (choosing_ || items.empty()) return;
 #ifdef REDOVERDRIVE_TEST_GAME_PROTOCOLS
     // Let the simulated driver fixture select a value without competing for the user's mouse or keyboard.
@@ -1480,7 +1501,7 @@ std::wstring App::dependencyHint(const Field& field, const Field& parent) {
     const auto option = parent.optionIndex(field.dependency.required);
     if (!option) return L"Change " + parent.name;
     const auto& choice = parent.options[*option];
-    return L"Choose " + (choice == L"Override application settings" ? L"Override" : choice) + L" in " + parent.name;
+    return L"Choose " + (choice == L"Override application settings" || choice == L"Override application tessellation" ? L"Override" : choice) + L" in " + parent.name;
 }
 
 const Device* App::device() const {
@@ -1854,7 +1875,7 @@ bool App::validEdits(Edits& edits, std::wstring& reason) const {
     edits.display = snapshot_.display;
     if (const auto* selected = display()) {
         edits.displayIdentity = selected->identity;
-        if (draft_.contains(L"value/color-depth")) edits.displayOutput = *selected;
+        edits.displayOutput = *selected;
     }
     edits.factory = snapshot_.factory;
     edits.preset = snapshot_.currentPreset;
@@ -1933,7 +1954,8 @@ void App::apply() {
 void App::preset(int value) {
     const auto expected = snapshot_;
     std::wstring prompt = value < 0
-        ? L"Reset this GPU to AMD factory tuning? The current manual values will be saved as a recovery profile."
+        ? (expected.autoTuningResetAvailable ? L"Restore the verified factory baseline saved before Auto Tuning?" :
+            L"Reset this GPU to AMD factory tuning? The current manual values will be saved as a recovery profile.")
         : L"Apply this AMD tuning preset to the selected GPU? It may replace manual tuning values.";
     if (!draft_.empty()) prompt += L" This also discards pending edits.";
     if (MessageBoxW(hwnd_, prompt.c_str(), L"Change GPU tuning mode", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
@@ -2006,8 +2028,10 @@ void App::stageProfile(const fs::path& file) {
             return;
         }
         for (size_t i = 0; i < profile->curve.size(); ++i) {
-            next[L"fan/t" + std::to_wstring(i)] = std::to_wstring(profile->curve[i].temperature);
-            next[L"fan/s" + std::to_wstring(i)] = std::to_wstring(profile->curve[i].speed);
+            if (profile->curve[i].temperature != snapshot_.curve[i].temperature)
+                next[L"fan/t" + std::to_wstring(i)] = std::to_wstring(profile->curve[i].temperature);
+            if (profile->curve[i].speed != snapshot_.curve[i].speed)
+                next[L"fan/s" + std::to_wstring(i)] = std::to_wstring(profile->curve[i].speed);
         }
     }
     if (!leaveDraft()) return;
@@ -2056,6 +2080,7 @@ void App::importSettings(Group group) {
     draft_ = std::move(preview.draft);
     auto message = draft_.empty() ? std::wstring(L"No compatible changes to stage.") :
         std::to_wstring(draft_.size()) + L" changes staged. Review and select Apply.";
+    if (preview.deferred) message = L"Apply the required settings, then review this backup again for newly readable values.";
     if (preview.unavailable) message += L" Unavailable: " + std::to_wstring(preview.unavailable) + L".";
     if (preview.inactive) message += L" Inactive: " + std::to_wstring(preview.inactive) + L".";
     notify(std::move(message));

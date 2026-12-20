@@ -1,5 +1,6 @@
 #include "driver.h"
 #include "auto_tuning.h"
+#include "adlx_lifecycle.h"
 #include "display_color.h"
 #include "storage.h"
 #include "transaction.h"
@@ -611,7 +612,8 @@ bool sameTarget(const Snapshot& snapshot, const Edits& edits, bool displayChange
     if (!displayChanged) return true;
     const auto found = std::ranges::find(snapshot.displays, edits.display, &Display::key);
     return snapshot.display == edits.display && !edits.displayIdentity.empty() &&
-        found != snapshot.displays.end() && found->canConfigure() && found->identity == edits.displayIdentity;
+        found != snapshot.displays.end() && edits.displayOutput &&
+        found->identity == edits.displayIdentity && sameVerifiedDisplayTarget(*edits.displayOutput, *found);
 }
 
 const Display* selectedDisplay(const Snapshot& snapshot) {
@@ -713,7 +715,7 @@ public:
         : disabled_(disabled), data_(std::move(data)), settingsChanged_(std::move(settingsChanged)) {}
     ~Impl() { close(); }
     Live inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect = false,
-                 const std::wstring& preferredInstance = {});
+                 const std::wstring& preferredInstance = {}, bool reconcile = true);
     void setTelemetryTracking(bool enabled);
     Metrics sample(const std::wstring& gpu);
     Operation apply(const Edits& edits);
@@ -731,10 +733,12 @@ private:
     void inspectTuning(Live& live);
     void inspectGraphics(Live& live);
     void inspectDisplays(Live& live, const std::wstring& key);
-    void reconcileAutoTuning(Snapshot& snapshot);
+    void reconcileAutoTuning(Live& live);
+    Operation resetPendingAutoTuning(const Snapshot& expected);
     bool disabled_{}, tried_{}, retry_{}, trackTelemetry_{}, trackingTelemetry_{};
     fs::path data_;
     HMODULE library_{};
+    AdlxTerminationState terminationState_;
     IADLXSystem* system_{};
     ADLXTerminate_Fn terminate_{};
     IADLXGPUTuningServicesPtr tuning_;
@@ -745,7 +749,7 @@ private:
         size_t index{};
         AutoTuningListener* listener{};
         fs::path pending, recovery;
-        bool accepted{};
+        bool accepted{}, modeObserved{}, resetRequested{}, resetAccepted{};
     };
     std::optional<AutoTuningRun> autoRun_;
     struct AutoTuningRestore { Snapshot factory, completed; };
@@ -766,7 +770,7 @@ private:
 };
 
 void Driver::Impl::open() {
-    if (tried_) return;
+    if (tried_ || !terminationState_.canOpen()) return;
     tried_ = true;
     if (disabled_) {
         error_ = L"AMD driver access disabled for this session.";
@@ -822,10 +826,11 @@ void Driver::Impl::setTelemetryTracking(bool enabled) {
 }
 
 ADLX_RESULT Driver::Impl::close(bool preserveFactoryBaselines) {
+    if (const auto failed = terminationState_.failure()) return *failed;
     if (settingsListener_) settingsListener_->disconnect();
-    const bool graphicsDetached = !graphicsEvents_ || graphicsEvents_->Remove3DSettingsEventListener(settingsListener_.get()) == ADLX_OK;
-    const bool tuningDetached = !tuningEvents_ || tuningEvents_->RemoveGPUTuningEventListener(settingsListener_.get()) == ADLX_OK;
-    const bool displayDetached = !displayEvents_ || displayEvents_->RemoveDisplaySettingsEventListener(settingsListener_.get()) == ADLX_OK;
+    if (graphicsEvents_) graphicsEvents_->Remove3DSettingsEventListener(settingsListener_.get());
+    if (tuningEvents_) tuningEvents_->RemoveGPUTuningEventListener(settingsListener_.get());
+    if (displayEvents_) displayEvents_->RemoveDisplaySettingsEventListener(settingsListener_.get());
     graphicsEvents_.Release();
     tuningEvents_.Release();
     displayEvents_.Release();
@@ -843,13 +848,15 @@ ADLX_RESULT Driver::Impl::close(bool preserveFactoryBaselines) {
     const auto terminated = system_ && terminate_ ? terminate_() : ADLX_OK;
     system_ = nullptr;
     terminate_ = nullptr;
-    if ((!graphicsDetached || !tuningDetached || !displayDetached || !autoListeners_.empty()) &&
-        terminated != ADLX_OK && terminated != ADLX_ORPHAN_OBJECTS) {
-        // The driver may still call this listener. Keep it inert and retain the runtime until process exit.
+    terminationState_.finish(terminated, [this] {
+        if (library_) FreeLibrary(library_);
+    }, [this] {
+        // Termination was not confirmed. The runtime may still own callbacks, even when detach succeeded.
+        // Leave the DLL loaded and the disconnected listeners alive until process exit.
         settingsListener_.release();
         for (auto& listener : autoListeners_) listener.release();
         settingsChanged_ = {};
-    } else if (library_) FreeLibrary(library_);
+    });
     settingsListener_.reset();
     autoListeners_.clear();
     autoRun_.reset();
@@ -858,11 +865,13 @@ ADLX_RESULT Driver::Impl::close(bool preserveFactoryBaselines) {
     tried_ = retry_ = false;
     version_.clear();
     error_.clear();
+    if (terminationState_.failure()) error_ = L"AMD driver termination failed (ADLX " +
+        std::to_wstring(terminated) + L"). Close and reopen RedOverDrive to reconnect.";
     return terminated;
 }
 
 Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displayKey, bool reconnect,
-                           const std::wstring& preferredInstance) {
+                           const std::wstring& preferredInstance, bool reconcile) {
     if (reconnect && !autoRun_ && (!system_ || retry_ || !perf_ || !displays_ || !desktops_ || !tuning_ || !graphics_)) close();
     if (reconnect) {
         metricSupport_.Release();
@@ -953,7 +962,7 @@ Live Driver::Impl::inspect(const std::wstring& gpuKey, const std::wstring& displ
         }
         snapshot.fields.push_back(binding.field);
     }
-    reconcileAutoTuning(snapshot);
+    if (reconcile) reconcileAutoTuning(live);
     return live;
 }
 
@@ -1125,12 +1134,13 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
     auto& snapshot = live.snapshot;
     snapshot.customResolutionUnavailable = L"Select an active, identified AMD display.";
     snapshot.displayGammaUnavailable = snapshot.customResolutionUnavailable;
-    if (displays_ && ok(displays_->GetDisplays(&list)) && list) {
+    bool displayListComplete = displays_ && ok(displays_->GetDisplays(&list)) && list;
+    if (displayListComplete) {
         for (adlx_uint i = list->Begin(); i < list->End(); ++i) {
             IADLXDisplayPtr display;
-            if (!ok(list->At(i, &display)) || !display) continue;
+            if (!ok(list->At(i, &display)) || !display) { displayListComplete = false; continue; }
             const auto id = read<IADLXDisplay, adlx_size>(display, &IADLXDisplay::UniqueId);
-            if (!id) continue;
+            if (!id) { displayListComplete = false; continue; }
             Display info;
             info.key = std::to_wstring(*id);
             if (std::ranges::find(snapshot.displays, info.key, &Display::key) != snapshot.displays.end()) {
@@ -1156,14 +1166,14 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
     }
     std::vector<std::optional<DesktopRegion>> regions(snapshot.displays.size());
     IADLXDesktopListPtr desktopList;
-    if (desktops_ && ok(desktops_->GetDesktops(&desktopList)) && desktopList) {
-        bool complete = true;
+    bool desktopListComplete = desktops_ && ok(desktops_->GetDesktops(&desktopList)) && desktopList;
+    if (desktopListComplete) {
         std::set<std::wstring> found;
         for (adlx_uint i = desktopList->Begin(); i < desktopList->End(); ++i) {
             IADLXDesktopPtr desktop;
             IADLXDisplayListPtr attached;
             if (!ok(desktopList->At(i, &desktop)) || !desktop || !ok(desktop->GetDisplays(&attached)) || !attached) {
-                complete = false;
+                desktopListComplete = false;
                 continue;
             }
             int width{}, height{};
@@ -1173,12 +1183,12 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
             const auto displayCount = read<IADLXDesktop, adlx_uint>(desktop, &IADLXDesktop::GetNumberOfDisplays);
             for (adlx_uint j = attached->Begin(); j < attached->End(); ++j) {
                 IADLXDisplayPtr monitor;
-                if (!ok(attached->At(j, &monitor)) || !monitor) { complete = false; continue; }
+                if (!ok(attached->At(j, &monitor)) || !monitor) { desktopListComplete = false; continue; }
                 const auto id = read<IADLXDisplay, adlx_size>(monitor, &IADLXDisplay::UniqueId);
-                if (!id) { complete = false; continue; }
+                if (!id) { desktopListComplete = false; continue; }
                 const auto keyForMonitor = std::to_wstring(*id);
                 const auto match = std::ranges::find(snapshot.displays, keyForMonitor, &Display::key);
-                if (match == snapshot.displays.end()) continue;
+                if (match == snapshot.displays.end()) { desktopListComplete = false; continue; }
                 match->desktopAttached = true;
                 if (!found.insert(keyForMonitor).second) {
                     ambiguousDisplays.insert(keyForMonitor);
@@ -1196,12 +1206,12 @@ void Driver::Impl::inspectDisplays(Live& live, const std::wstring& key) {
                         position->x, position->y, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
             }
         }
-        if (complete) for (auto& monitor : snapshot.displays)
+        if (desktopListComplete) for (auto& monitor : snapshot.displays)
             if (!monitor.desktopAttached) monitor.desktopAttached = false;
     }
     // Display settings require an unambiguous association between the ID and the target.
     for (auto& monitor : snapshot.displays)
-        if (ambiguousDisplays.contains(monitor.key)) monitor.identity.clear();
+        if (!displayListComplete || !desktopListComplete || ambiguousDisplays.contains(monitor.key)) monitor.identity.clear();
     if (std::ranges::any_of(regions, [](const auto& region) { return region.has_value(); })) {
         const auto targets = windowsColorTargets();
         for (size_t i = 0; i < regions.size(); ++i) {
@@ -1497,27 +1507,27 @@ Metrics Driver::Impl::sample(const std::wstring& key) {
     };
     if (!metricSupport_ || !ok(perf_->GetCurrentGPUMetrics(metricGpu_, &sample)) || !sample) {
         missed();
-        return metrics;
+    } else {
+        using S = IADLXGPUMetricsSupport;
+        using M = IADLXGPUMetrics;
+        auto readMetric = [&]<class T>(Metric id, auto support, ADLX_RESULT (M::*value)(T*)) {
+            if (!read<S, adlx_bool>(metricSupport_, support).value_or(false)) return;
+            const auto result = read<M, T>(sample, value);
+            if (result && std::isfinite(static_cast<double>(*result))) metrics.values[id] = *result;
+        };
+        readMetric(usage, &S::IsSupportedGPUUsage, &M::GPUUsage);
+        readMetric(temperature, &S::IsSupportedGPUTemperature, &M::GPUTemperature);
+        readMetric(hotspot, &S::IsSupportedGPUHotspotTemperature, &M::GPUHotspotTemperature);
+        readMetric(clock, &S::IsSupportedGPUClockSpeed, &M::GPUClockSpeed);
+        readMetric(memoryClock, &S::IsSupportedGPUVRAMClockSpeed, &M::GPUVRAMClockSpeed);
+        readMetric(boardPower, &S::IsSupportedGPUTotalBoardPower, &M::GPUTotalBoardPower);
+        readMetric(chipPower, &S::IsSupportedGPUPower, &M::GPUPower);
+        readMetric(fanRpm, &S::IsSupportedGPUFanSpeed, &M::GPUFanSpeed);
+        readMetric(memoryUsed, &S::IsSupportedGPUVRAM, &M::GPUVRAM);
+        readMetric(voltage, &S::IsSupportedGPUVoltage, &M::GPUVoltage);
+        if (std::ranges::any_of(metrics.values, [](auto value) { return value.has_value(); })) sampleFailures_ = 0;
+        else missed();
     }
-    using S = IADLXGPUMetricsSupport;
-    using M = IADLXGPUMetrics;
-    auto readMetric = [&]<class T>(Metric id, auto support, ADLX_RESULT (M::*value)(T*)) {
-        if (!read<S, adlx_bool>(metricSupport_, support).value_or(false)) return;
-        const auto result = read<M, T>(sample, value);
-        if (result && std::isfinite(static_cast<double>(*result))) metrics.values[id] = *result;
-    };
-    readMetric(usage, &S::IsSupportedGPUUsage, &M::GPUUsage);
-    readMetric(temperature, &S::IsSupportedGPUTemperature, &M::GPUTemperature);
-    readMetric(hotspot, &S::IsSupportedGPUHotspotTemperature, &M::GPUHotspotTemperature);
-    readMetric(clock, &S::IsSupportedGPUClockSpeed, &M::GPUClockSpeed);
-    readMetric(memoryClock, &S::IsSupportedGPUVRAMClockSpeed, &M::GPUVRAMClockSpeed);
-    readMetric(boardPower, &S::IsSupportedGPUTotalBoardPower, &M::GPUTotalBoardPower);
-    readMetric(chipPower, &S::IsSupportedGPUPower, &M::GPUPower);
-    readMetric(fanRpm, &S::IsSupportedGPUFanSpeed, &M::GPUFanSpeed);
-    readMetric(memoryUsed, &S::IsSupportedGPUVRAM, &M::GPUVRAM);
-    readMetric(voltage, &S::IsSupportedGPUVoltage, &M::GPUVoltage);
-    if (std::ranges::any_of(metrics.values, [](auto value) { return value.has_value(); })) sampleFailures_ = 0;
-    else missed();
 
     if (!trackingTelemetry_) return metrics;
     IADLXSystemMetricsSupportPtr systemSupport;
@@ -1866,6 +1876,10 @@ Operation Driver::Impl::apply(const Edits& edits) {
         live = Live{std::move(live.snapshot)};
         const auto closed = close(true);
         updated = inspect(edits.gpu, edits.display).snapshot;
+        if (terminationState_.failure()) {
+            result.applied = result.restored = false;
+            result.message = L"FreeSync changes could not be verified. " + updated.status;
+        }
         if (closed == ADLX_OK && (result.applied || result.restored)) {
             for (int attempt = 0; attempt < 6 && !matches(updated, result.applied); ++attempt) {
                 Sleep(200);
@@ -1923,8 +1937,10 @@ Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
     auto live = inspect(gpu, display);
     auto fail = [&](std::wstring text) { return Operation{std::move(live.snapshot), std::move(text)}; };
     if (!live.gpu || live.snapshot.gpu != gpu || !tuning_) return fail(L"The selected GPU is unavailable.");
-    if (live.snapshot.tuningWriteBlocked)
+    if (live.snapshot.tuningWriteBlocked) {
+        if (preset == -1 && live.snapshot.autoTuningResetAvailable) return resetPendingAutoTuning(expected);
         return fail(L"Waiting for the driver to confirm Auto Tuning. Refresh before changing tuning settings.");
+    }
     if (preset < -1 || (preset == -1 && !live.snapshot.factory) ||
         (preset >= 0 && (!live.preset || !std::ranges::any_of(live.snapshot.presets,
             [&](const auto& entry) { return entry.first == preset; }))))
@@ -1934,10 +1950,24 @@ Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
     if ((preset == -1 && atFactoryTuning(live.snapshot)) || live.snapshot.currentPreset == preset)
         return fail(L"The requested tuning mode is already active.");
     const auto profile = tuningProfile(live.snapshot);
-    if (!sameTuningState(live.snapshot, expected))
+    if (!sameTuningState(expected, live.snapshot))
         return fail(L"Tuning values or mode changed in the driver. Review them before continuing.");
     const auto device = std::ranges::find(live.snapshot.devices, gpu, &Device::key);
     const auto recovery = device != live.snapshot.devices.end() ? recoveryFile(data_, device->recoveryKey) : fs::path{};
+    const auto factoryBaseline = autoFactoryBaselines_.find(gpu);
+    if (preset == -1 && factoryBaseline != autoFactoryBaselines_.end() &&
+        sameTuningGpu(factoryBaseline->second.factory, live.snapshot) && !live.snapshot.currentPreset &&
+        live.snapshot.automaticMode == factoryBaseline->second.completed.automaticMode) {
+        if (autoRun_) return fail(L"Finish verifying the Auto Tuning operation on the other GPU before restoring this one.");
+        const auto mode = std::ranges::find(autoTuningModes, static_cast<AutoTuningMode>(*live.snapshot.automaticMode));
+        if (mode == autoTuningModes.end()) return fail(L"The completed Auto Tuning mode could not be identified.");
+        // Preserve the saved factory baseline even if a completed run's reset finishes after the first readback.
+        const auto pendingFactory = savePendingRecovery(recovery, tuningProfile(factoryBaseline->second.factory));
+        if (pendingFactory.empty()) return fail(L"Could not save the factory recovery profile. Tuning was not changed.");
+        autoRun_ = AutoTuningRun{factoryBaseline->second.factory, static_cast<size_t>(mode - autoTuningModes.begin()),
+            nullptr, pendingFactory, recovery, true, true, false, false};
+        return resetPendingAutoTuning(expected);
+    }
     const auto pending = savePendingRecovery(recovery, profile);
     if (pending.empty())
         return fail(L"Could not save the recovery profile. Tuning was not changed.");
@@ -1947,22 +1977,11 @@ Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
         DeleteFileW(pending.c_str());
         return {std::move(current.snapshot), L"The hardware or tuning state changed before Apply. Review the current values."};
     }
-    const auto factoryBaseline = autoFactoryBaselines_.find(gpu);
-    const bool restoringAuto = preset == -1 && factoryBaseline != autoFactoryBaselines_.end() &&
-        !live.snapshot.currentPreset && live.snapshot.automaticMode == factoryBaseline->second.completed.automaticMode;
     const auto result = preset == -1 ? tuning_->ResetToFactory(current.gpu)
         : std::invoke(presets[preset].apply, current.preset.GetPtr());
     auto updated = inspect(gpu, display).snapshot;
-    if (restoringAuto && result == ADLX_OK) {
-        for (int attempt = 0; attempt < 8 && updated.gpu == gpu &&
-             !sameTuningState(updated, factoryBaseline->second.factory); ++attempt) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            updated = inspect(gpu, display).snapshot;
-        }
-    }
     const bool verified = updated.gpu == gpu && (preset == -1
-        ? atFactoryTuning(updated) && (!restoringAuto || sameTuningState(updated, factoryBaseline->second.factory))
-        : updated.presetModeKnown && updated.currentPreset == preset);
+        ? atFactoryTuning(updated) : updated.presetModeKnown && updated.currentPreset == preset);
     if (!ok(result) || !verified) {
         std::wstring message = result == ADLX_RESET_NEEDED
             ? L"This preset requires an explicit factory reset before retrying."
@@ -1970,7 +1989,7 @@ Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
                          : L"Driver returned ADLX " + std::to_wstring(result) + L".";
         const auto& original = live.snapshot;
         const bool originalKnown = original.factory && original.presetModeKnown && original.automaticMode.has_value();
-        if (!restoringAuto && originalKnown && !sameTuningState(updated, original) && updated.gpu == gpu && updated.presetModeKnown &&
+        if (originalKnown && !sameTuningState(updated, original) && updated.gpu == gpu && updated.presetModeKnown &&
             updated.automaticMode == 0 && (atFactoryTuning(original) || original.currentPreset.has_value())) {
             auto target = inspect(gpu, display);
             if (sameTuningState(target.snapshot, updated)) {
@@ -1988,32 +2007,100 @@ Operation Driver::Impl::setPreset(const Snapshot& expected, int preset) {
         return {std::move(updated), std::move(message)};
     }
     autoFactoryBaselines_.erase(gpu);
-    if (restoringAuto) {
-        DeleteFileW(pending.c_str());
-        return {std::move(updated), L"Factory settings restored and original readable tuning values verified.", true};
-    }
     const bool promoted = MoveFileExW(pending.c_str(), recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     return {std::move(updated), promoted ? L"Tuning mode applied and verified. Recovery profile saved."
         : L"Tuning mode applied and verified. The recovery snapshot remains in a separate file.", true};
 }
 
-void Driver::Impl::reconcileAutoTuning(Snapshot& snapshot) {
+void Driver::Impl::reconcileAutoTuning(Live& live) {
     if (!autoRun_) return;
-    const auto& run = *autoRun_;
-    const auto completion = run.listener->completion.waitFor(std::chrono::milliseconds(0));
-    if (autoTuningModeVerified(run.baseline, snapshot, run.index, completion)) {
-        if (run.accepted) {
-            autoFactoryBaselines_.insert_or_assign(snapshot.gpu, AutoTuningRestore{run.baseline, snapshot});
-            MoveFileExW(run.pending.c_str(), run.recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    auto& run = *autoRun_;
+    const auto completion = run.listener ? run.listener->completion.waitFor(std::chrono::milliseconds(0)) : std::nullopt;
+    if (run.resetRequested) {
+        // A timed-out reset may still take effect. Only the original factory state can resolve it.
+        if (sameTuningGpu(run.baseline, live.snapshot)) {
+            const auto gpu = live.snapshot.gpu, display = live.snapshot.display;
+            const bool restored = pollFactoryReadback(run.baseline, live.snapshot, [&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                live = inspect(gpu, display, false, {}, false);
+                return live.snapshot;
+            });
+            if (restored) {
+                if (run.resetAccepted) DeleteFileW(run.pending.c_str());
+                autoFactoryBaselines_.erase(run.baseline.gpu);
+                autoRun_.reset();
+                return;
+            }
         }
-    } else if (completion && std::ranges::none_of(*completion, std::identity{}) && sameTuningState(run.baseline, snapshot)) {
+    } else if (autoTuningModeVerified(run.baseline, live.snapshot, run.index, completion)) {
+        run.modeObserved = true;
+        if (run.accepted) {
+            // The late callback may precede the getters. Use the same stability check as immediate completion.
+            const auto gpu = live.snapshot.gpu, display = live.snapshot.display;
+            const bool stable = pollAutoTuningReadback(run.baseline, live.snapshot, run.index, completion, [&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                live = inspect(gpu, display, false, {}, false); // Keep the new binding objects with their snapshot.
+                return live.snapshot;
+            });
+            if (stable) {
+                autoFactoryBaselines_.insert_or_assign(live.snapshot.gpu, AutoTuningRestore{run.baseline, live.snapshot});
+                MoveFileExW(run.pending.c_str(), run.recovery.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                autoRun_.reset();
+                return;
+            }
+        }
+    }
+    if (!run.resetRequested && completion && std::ranges::none_of(*completion, std::identity{}) && sameTuningState(run.baseline, live.snapshot)) {
         DeleteFileW(run.pending.c_str());
-    } else {
-        snapshot.autoTuningPending = true;
-        snapshot.tuningWriteBlocked = !differentTuningGpu(run.baseline, snapshot);
+        autoRun_.reset();
         return;
     }
-    autoRun_.reset();
+    live.snapshot.autoTuningPending = true;
+    live.snapshot.tuningWriteBlocked = !differentTuningGpu(run.baseline, live.snapshot);
+    live.snapshot.autoTuningResetAvailable =
+        canResetPendingAutoTuning(run.baseline, live.snapshot, run.index, run.modeObserved);
+}
+
+Operation Driver::Impl::resetPendingAutoTuning(const Snapshot& expected) {
+    if (!autoRun_) return {expected, L"The pending Auto Tuning run is unavailable."};
+    auto& run = *autoRun_;
+    auto live = inspect(expected.gpu, expected.display, false, {}, false);
+    const auto recovery = readProfile(run.pending);
+    if (!live.gpu || !tuning_ || !sameTuningState(expected, live.snapshot) ||
+        !canResetPendingAutoTuning(run.baseline, live.snapshot, run.index, run.modeObserved) ||
+        !recovery || *recovery != tuningProfile(run.baseline)) {
+        if (!run.listener && !run.resetRequested) {
+            // This reset-only run was provisional. No driver setter was called.
+            autoRun_.reset();
+            return {std::move(live.snapshot), L"The completed Auto Tuning target changed before reset. The factory recovery file was kept."};
+        }
+        live.snapshot.autoTuningPending = true;
+        live.snapshot.tuningWriteBlocked = !differentTuningGpu(run.baseline, live.snapshot);
+        live.snapshot.autoTuningResetAvailable = canResetPendingAutoTuning(run.baseline, live.snapshot, run.index, run.modeObserved);
+        return {std::move(live.snapshot), L"Could not verify the pending Auto Tuning target or recovery file. Refresh before retrying."};
+    }
+    // The factory recovery snapshot was saved before Auto Tuning started. No incomplete current values
+    // are written over it. Verify the original factory state twice after this explicit reset.
+    run.resetRequested = true;
+    const auto result = tuning_->ResetToFactory(live.gpu);
+    run.resetAccepted = result == ADLX_OK;
+    auto updated = inspect(expected.gpu, expected.display, false, {}, false).snapshot;
+    const bool restored = pollFactoryReadback(run.baseline, updated, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        updated = inspect(expected.gpu, expected.display, false, {}, false).snapshot;
+        return updated;
+    });
+    if (restored) {
+        if (result == ADLX_OK) DeleteFileW(run.pending.c_str());
+        autoFactoryBaselines_.erase(expected.gpu);
+        autoRun_.reset();
+        return {std::move(updated), result == ADLX_OK ? L"Factory settings restored and original readable values verified." :
+            L"The driver returned an error, but original factory settings were verified. The recovery file was kept.", result == ADLX_OK};
+    }
+    updated.autoTuningPending = true;
+    updated.tuningWriteBlocked = !differentTuningGpu(run.baseline, updated);
+    updated.autoTuningResetAvailable = canResetPendingAutoTuning(run.baseline, updated, run.index, run.modeObserved);
+    return {std::move(updated), L"Factory restoration could not be verified. The original factory recovery file was kept."};
 }
 
 Operation Driver::Impl::startAutoTuning(const Snapshot& expected, AutoTuningMode mode) {
@@ -2046,27 +2133,19 @@ Operation Driver::Impl::startAutoTuning(const Snapshot& expected, AutoTuningMode
     bool stableReadback = false;
     if (completion && (*completion)[index]) {
         // The notification can arrive before all getters reflect the new mode.
-        for (int attempt = 0; attempt < 8 && !stableReadback; ++attempt) {
+        stableReadback = pollAutoTuningReadback(live.snapshot, updated, index, completion, [&] {
             std::this_thread::sleep_for(250ms);
-            auto next = inspect(expected.gpu, expected.display).snapshot;
-            stableReadback = autoTuningModeVerified(live.snapshot, next, index, completion) &&
-                autoTuningReadbackAvailable(live.snapshot, next) && sameTuningState(updated, next);
-            updated = std::move(next);
-        }
+            updated = inspect(expected.gpu, expected.display).snapshot;
+            return updated;
+        });
     }
     const bool modeVerified = autoTuningModeVerified(live.snapshot, updated, index, completion);
-    if (modeVerified) {
-        if (result != ADLX_OK)
-            return {std::move(updated), L"The driver reports this mode active but did not accept the Auto Tuning request "
-                L"(ADLX " + std::to_wstring(result) + L"). The factory recovery snapshot was kept."};
+    if (modeVerified && result == ADLX_OK && stableReadback) {
         autoFactoryBaselines_.insert_or_assign(updated.gpu, AutoTuningRestore{live.snapshot, updated});
         const bool saved = MoveFileExW(pending.c_str(), recovery.c_str(),
                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-        if (stableReadback)
-            return {std::move(updated), saved ? L"Auto Tuning completed. Active mode and readable values verified."
-                : L"Auto Tuning completed and verified. The factory recovery snapshot remains in a separate file.", true};
-        return {std::move(updated), L"The driver reports the selected Auto Tuning mode active. Full verification failed. "
-            L"Use Reset to Factory to restore the saved baseline."};
+        return {std::move(updated), saved ? L"Auto Tuning completed. Active mode and readable values verified."
+            : L"Auto Tuning completed and verified. The factory recovery snapshot remains in a separate file.", true};
     }
     if ((rejected || (completion && std::ranges::none_of(*completion, std::identity{}))) &&
         sameTuningState(live.snapshot, updated)) {
@@ -2075,16 +2154,20 @@ Operation Driver::Impl::startAutoTuning(const Snapshot& expected, AutoTuningMode
             : L"Auto Tuning was rejected by the driver (ADLX " + std::to_wstring(result) + L").";
         return {std::move(updated), message + L" Original factory tuning values verified."};
     }
-    autoRun_ = AutoTuningRun{std::move(live.snapshot), index, listener, pending, recovery, result == ADLX_OK};
+    autoRun_ = AutoTuningRun{std::move(live.snapshot), index, listener, pending, recovery, result == ADLX_OK, modeVerified};
     updated.autoTuningPending = updated.tuningWriteBlocked = true;
+    updated.autoTuningResetAvailable = canResetPendingAutoTuning(autoRun_->baseline, updated, index, modeVerified);
     const auto failure = result == ADLX_OK ? L"Auto Tuning completion could not be verified."
         : L"Auto Tuning status is uncertain (ADLX " + std::to_wstring(result) + L").";
-    return {std::move(updated), failure + L" "
-        L"Tuning changes are paused until the driver reports the result. Refresh to check again."};
+    const auto guidance = updated.autoTuningResetAvailable ? L"Refresh to verify the values, or use Reset to Factory to restore the saved baseline." :
+        L"Tuning changes are paused until the driver reports the result. Refresh to check again.";
+    return {std::move(updated), failure + L" " + guidance};
 }
 
 Operation Driver::Impl::restoreAutoTuning(const Snapshot& expected, const Snapshot& factory) {
     const auto run = autoFactoryBaselines_.find(expected.gpu);
+    if (autoRun_ && expected.autoTuningResetAvailable && sameTuningState(factory, autoRun_->baseline))
+        return resetPendingAutoTuning(expected);
     if (run == autoFactoryBaselines_.end() || !sameTuningState(expected, run->second.completed) ||
         !sameTuningState(factory, run->second.factory))
         return {expected, L"The completed Auto Tuning run or original factory settings could not be verified."};

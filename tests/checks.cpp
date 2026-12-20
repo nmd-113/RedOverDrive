@@ -1,5 +1,6 @@
 #include "../src/storage.h"
 #include "../src/auto_tuning.h"
+#include "../src/adlx_lifecycle.h"
 #include "../src/launcher_scan.h"
 #include "../src/display_color.h"
 #include "../src/settings_backup.h"
@@ -87,6 +88,31 @@ bool chillRangeRestoreChecks() {
     return passed;
 }
 
+bool terminationChecks() {
+    using namespace at;
+    bool passed = true;
+    for (const auto result : {ADLX_OK, ADLX_ORPHAN_OBJECTS, ADLX_FAIL, ADLX_PENDING_OPERATION,
+                             ADLX_TIMEOUT_OPERATION, ADLX_TERMINATED, ADLX_ALREADY_INITIALIZED}) {
+        AdlxTerminationState session;
+        int unloaded = 0, retained = 0;
+        session.finish(result, [&] { ++unloaded; }, [&] { ++retained; });
+        const bool ended = result == ADLX_OK || result == ADLX_ORPHAN_OBJECTS;
+        passed &= check(unloaded == (ended ? 1 : 0) && retained == (ended ? 0 : 1) &&
+            session.canOpen() == ended && (ended ? !session.failure() : session.failure() == result),
+            "ADLX termination did not select the correct runtime lifetime");
+        if (!ended) {
+            session.finish(ADLX_OK, [&] { ++unloaded; }, [&] { ++retained; });
+            passed &= check(!session.canOpen() && session.failure() == result && unloaded == 0 && retained == 1,
+                "An uncertain ADLX session allowed a second termination or unload");
+        } else {
+            session.finish(ADLX_OK, [&] { ++unloaded; }, [&] { ++retained; });
+            passed &= check(session.canOpen() && unloaded == 2 && !retained,
+                "A cleanly terminated session could not be reopened and closed again");
+        }
+    }
+    return passed;
+}
+
 bool autoTuningChecks() {
     using namespace at;
     using namespace std::chrono_literals;
@@ -141,6 +167,58 @@ bool autoTuningChecks() {
     active.fields.front().value.reset();
     passed &= check(!autoTuningReadbackAvailable(factory, active) && !sameTuningState(factory, active),
         "Missing voltage readback was accepted");
+    // Simulate a delayed callback, missing getters, changing values, then two matching reads.
+    auto tuned = factory;
+    tuned.automaticMode = 1;
+    tuned.factory = false;
+    tuned.fields.front().value = 1100;
+    auto unreadable = tuned;
+    unreadable.fields.front().value.reset();
+    auto changing = tuned;
+    changing.fields.front().value = 1110;
+    std::vector<Snapshot> observations{unreadable, changing, tuned, tuned};
+    size_t reads = 0;
+    passed &= check(pollAutoTuningReadback(factory, factory, 0, completion, [&] { return observations.at(reads++); }) &&
+        reads == observations.size(), "Delayed completion was verified before two stable readable observations");
+    reads = 0;
+    passed &= check(!pollAutoTuningReadback(factory, unreadable, 0, completion, [&] { ++reads; return unreadable; }) &&
+        reads == 8, "Missing getters were promoted or the readback retries were unbounded");
+    reads = 0;
+    passed &= check(!pollAutoTuningReadback(factory, tuned, 0, completion, [&] {
+        return ++reads % 2 ? changing : tuned;
+    }) && reads == 8, "Unstable Auto Tuning values were accepted");
+    auto replaced = tuned;
+    replaced.devices.front().recoveryKey = L"instance:replacement";
+    reads = 0;
+    passed &= check(!pollAutoTuningReadback(factory, tuned, 0, completion, [&] { ++reads; return replaced; }) &&
+        reads == 1 && !canResetPendingAutoTuning(factory, replaced, 0, true),
+        "Auto Tuning accepted or allowed reset on a GPU with a reused runtime key");
+    passed &= check(!stableAutoTuningReadback(factory, tuned, tuned, 0, std::nullopt) &&
+        !stableAutoTuningReadback(factory, tuned, tuned, 0, wrong) &&
+        !canResetPendingAutoTuning(factory, tuned, 0, false) &&
+        canResetPendingAutoTuning(factory, unreadable, 0, true) &&
+        canResetPendingAutoTuning(factory, factory, 0, true),
+        "Pending Auto Tuning verification or explicit factory recovery policy was incorrect");
+    auto unknownFactory = tuned;
+    unknownFactory.factory.reset();
+    reads = 0;
+    passed &= check(!pollAutoTuningReadback(factory, unknownFactory, 0, completion, [&] {
+        ++reads; return unknownFactory;
+    }) && reads == 8 && !canResetPendingAutoTuning(factory, unknownFactory, 0, true),
+        "Unreadable factory status allowed verified Auto Tuning or reset");
+    reads = 0;
+    passed &= check(!pollFactoryReadback(factory, tuned, [&] { ++reads; return tuned; }) && reads == 8,
+        "An active Auto Tuning mode resolved an unconfirmed factory reset");
+    observations = {tuned, factory, factory};
+    reads = 0;
+    passed &= check(pollFactoryReadback(factory, tuned, [&] { return observations.at(reads++); }) &&
+        reads == observations.size(), "Late factory recovery was not verified after two matching reads");
+    reads = 0;
+    passed &= check(!pollFactoryReadback(factory, factory, [&] { ++reads; return replaced; }) && reads == 1,
+        "Factory reset readback accepted a replaced GPU");
+    auto otherMode = tuned;
+    otherMode.automaticMode = 2;
+    passed &= check(!canResetPendingAutoTuning(factory, otherMode, 0, true), "A different Auto Tuning mode allowed pending reset");
     active = factory;
     active.curve.front().speed++;
     passed &= check(!sameTuningState(factory, active), "Different fan curve was accepted as restored");
@@ -341,6 +419,23 @@ bool backupChecks(const at::fs::path& dir) {
     const auto preview = previewSettingsRestore(current, Group::graphics, *graphics);
     passed &= check(preview.error.empty() && preview.draft == std::map<std::wstring, std::wstring>{{L"value/anti-lag", L"0"}},
         "Graphics restore did not stage the verified difference");
+    Field chill{L"chill", L"Radeon Chill", L"", Group::graphics, {0, 1, 1}, 0, true};
+    Field limit{L"chill-min", L"Chill minimum", L"FPS", Group::graphics, {30, 300, 1}};
+    limit.dependency = {L"chill", 1};
+    limit.readAfterParentChange = true;
+    current.fields.push_back(chill);
+    current.fields.push_back(limit);
+    SettingsBackup grouped{Group::graphics, L"model", L"", L"", {{L"chill", 1}, {L"chill-min", 60}}};
+    const auto firstPass = previewSettingsRestore(current, Group::graphics, grouped);
+    passed &= check(firstPass.error.empty() && firstPass.deferred == 1 && firstPass.unavailable == 0 &&
+        firstPass.draft == std::map<std::wstring, std::wstring>{{L"value/chill", L"1"}},
+        "Hidden dependent backup value was not deferred until its parent is applied");
+    current.fields[current.fields.size() - 2].value = 1;
+    current.fields.back().value = 50;
+    const auto secondPass = previewSettingsRestore(current, Group::graphics, grouped);
+    passed &= check(secondPass.deferred == 0 && secondPass.unavailable == 0 &&
+        secondPass.draft == std::map<std::wstring, std::wstring>{{L"value/chill-min", L"60"}},
+        "A newly readable dependent backup value was not staged");
     auto other = current.displays.front();
     other.key = L"identical-screen";
     current.displays.push_back(other);
@@ -370,6 +465,28 @@ bool transactionChecks() {
     passed &= check(!monitor.canConfigure(), "An inactive display allowed writes");
     monitor.desktopAttached = true;
     passed &= check(monitor.canConfigure(), "An identified, attached display rejected configuration");
+    monitor.key = L"display";
+    monitor.gpu = L"owner";
+    monitor.colorTarget = L"target-a";
+    auto changed = monitor;
+    passed &= check(at::sameVerifiedDisplayTarget(monitor, changed), "Verified display target was rejected");
+    changed.gpu = L"other-owner";
+    passed &= check(!at::sameVerifiedDisplayTarget(monitor, changed), "Display owner changed without rejecting the target");
+    changed = monitor;
+    changed.colorTarget = L"target-b";
+    passed &= check(!at::sameVerifiedDisplayTarget(monitor, changed), "Windows display target changed without rejection");
+    changed = monitor;
+    changed.colorTarget.clear();
+    passed &= check(!at::sameVerifiedDisplayTarget(monitor, changed), "Known Windows display target disappeared without rejection");
+    auto legacyMonitor = monitor;
+    legacyMonitor.colorTarget.clear();
+    passed &= check(at::sameVerifiedDisplayTarget(legacyMonitor, changed), "Older driver without Windows target details was rejected");
+    changed = monitor;
+    changed.identity.clear();
+    passed &= check(!at::sameVerifiedDisplayTarget(monitor, changed), "Incomplete monitor identity allowed a display write");
+    changed = monitor;
+    changed.desktopAttached = false;
+    passed &= check(!at::sameVerifiedDisplayTarget(monitor, changed), "Inactive monitor allowed a display write");
     monitor.identity.clear();
     passed &= check(monitor.active() && !monitor.canConfigure(), "A display with no identity allowed writes");
     at::Field colorDepth{L"color-depth", L"Output color depth", L"bpc", at::Group::display, {6, 16, 2}};
@@ -546,6 +663,62 @@ bool displayColorChecks() {
     return passed;
 }
 
+bool steamLibraryChecks(const at::fs::path& dir) {
+    using namespace at;
+    const auto main = dir / L"SteamFixture";
+    const auto apps = main / L"steamapps";
+    const auto installed = apps / L"common" / L"Game";
+    fs::create_directories(installed);
+    std::ofstream(apps / L"appmanifest_123.acf") << R"VDF("AppState" { "appid" "123" "name" "Fixture" "installdir" "Game" })VDF";
+    auto result = scanSteamLibraries(main);
+    bool passed = check(!result.partial && result.games.size() == 1, "Missing legacy libraryfolders file blocked a valid main library");
+    const auto config = apps / L"libraryfolders.vdf";
+    const auto secondary = dir / L"SecondarySteam";
+    const auto secondaryApps = secondary / L"steamapps";
+    const auto secondaryGame = secondaryApps / L"common" / L"SecondGame";
+    fs::create_directories(secondaryGame);
+    std::ofstream(secondaryApps / L"appmanifest_789.acf") << R"VDF("AppState" { "appid" "789" "name" "Second" "installdir" "SecondGame" })VDF";
+    std::ofstream(config) << R"VDF("libraryfolders" { "0" { "path" )VDF" << std::quoted(secondary.generic_string()) << " } }";
+    result = scanSteamLibraries(main);
+    passed &= check(!result.partial && result.games.size() == 2, "Modern secondary Steam library was not discovered");
+    std::ofstream(config) << R"VDF("LibraryFolders" { "TimeNextStatsReport" "123" "1" )VDF" <<
+        std::quoted(secondary.generic_string()) << " }";
+    result = scanSteamLibraries(main);
+    passed &= check(!result.partial && result.games.size() == 2, "Legacy secondary Steam library was not discovered");
+    fs::remove(secondaryApps / L"appmanifest_789.acf");
+    fs::remove(secondaryGame);
+    fs::remove(secondaryApps / L"common");
+    fs::remove(secondaryApps);
+    fs::remove(secondary);
+    std::ofstream(config) << R"VDF("libraryfolders" { "path" "unterminated)VDF";
+    result = scanSteamLibraries(main);
+    passed &= check(result.partial && result.games.size() == 1, "Malformed libraryfolders silently reported a complete scan");
+    std::ofstream(config) << R"VDF("libraryfolders" { "path" "relative-library" })VDF";
+    result = scanSteamLibraries(main);
+    passed &= check(result.partial && result.games.size() == 1, "Invalid secondary library path silently reported a complete scan");
+    std::ofstream(config) << R"VDF("libraryfolders" { "path" "relative")VDF";
+    result = scanSteamLibraries(main);
+    passed &= check(result.partial && result.games.size() == 1, "Unbalanced libraryfolders silently reported a complete scan");
+    std::ofstream(config) << R"VDF("wrong-root" {})VDF";
+    result = scanSteamLibraries(main);
+    passed &= check(result.partial && result.games.size() == 1, "Invalid libraryfolders root silently reported a complete scan");
+    std::vector<Game> full;
+    for (int id = 1; id <= 1000; ++id) full.push_back({L"Game", std::to_wstring(id), L"", 0, true});
+    const auto capacity = mergeDiscoveredGames(full, {{L"Additional game", L"1001", L"", 0, true}});
+    passed &= check(capacity.skippedAtCapacity == 1 && full.size() == 1000, "Full game library did not report skipped games");
+    fs::remove(config);
+    std::ofstream(apps / L"appmanifest_456.acf") << R"VDF("AppState" { "appid" "456)VDF";
+    result = scanSteamLibraries(main);
+    passed &= check(result.partial && result.games.size() == 1, "Unreadable manifest silently reported a complete scan");
+    fs::remove(apps / L"appmanifest_456.acf");
+    fs::remove(apps / L"appmanifest_123.acf");
+    fs::remove(installed);
+    fs::remove(apps / L"common");
+    fs::remove(apps);
+    fs::remove(main);
+    return passed;
+}
+
 bool launcherChecks(const at::fs::path& dir) {
     using namespace at;
     const auto manifests = dir / L"manifests";
@@ -668,8 +841,8 @@ int main() {
     const bool transactions = transactionChecks();
     const bool backups = backupChecks(scratch);
     const bool displayColor = displayColorChecks();
-    const bool launchers = launcherChecks(scratch);
-    const bool autoTuning = autoTuningChecks();
+    const bool launchers = launcherChecks(scratch) && steamLibraryChecks(scratch);
+    const bool autoTuning = autoTuningChecks() && terminationChecks();
     const bool chill = chillFrameLimitChecks() && chillRangeRestoreChecks();
     for (const auto* name : {L"sample.atprofile", L"sample.atprofile.pending-1.atprofile", L"prefs", L"games",
                            L"metrics.csv", L"display.atsettings"})

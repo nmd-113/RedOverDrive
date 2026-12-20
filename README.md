@@ -1,6 +1,6 @@
 # RedOverDrive
 
-RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. Version 0.5 adds a light theme, reorganizes related settings into compact groups, and improves recovery when a game preset only partially applies. [Release notes](RELEASE_NOTES.md)
+RedOverDrive is a portable Windows utility for monitoring and tuning AMD Radeon graphics. Version 0.6 refines the interface, improves game discovery and recovery, and strengthens Auto Tuning and AMD driver session verification. [Release notes](RELEASE_NOTES.md)
 
 ![RedOverDrive Home showing the selected Radeon GPU and live utilization, temperature, clock, and board power](docs/screenshots/home.png)
 
@@ -22,7 +22,7 @@ Use **System / Settings → Preferences → Light theme** to switch between the 
 | Adjust graphics settings | **Gaming → Global Graphics** groups AFMF, Chill, and sharpening under **Graphics options**, with frame limits, filtering, tessellation, and shader cache reset under **Advanced graphics**. Select **Apply** to commit staged changes. |
 | Save settings for a game | **Gaming → Game Library → Profile** shows the graphics preset first and uses the same order as **Global Graphics**. Use **Game Details** for the executable and launch options. |
 | Tune clocks, voltage, fans, or power | **Performance → Tuning** groups the active mode, presets, and Auto Tuning above the manual GPU, VRAM, fan, and power sections. **Performance → Profiles** handles import, export, and recovery. |
-| Configure a monitor | Open **Gaming → Display Settings** or **System / Settings → Display**. FreeSync and scaling are under **Display options**. **Color Settings** jumps to color depth, pixel format, and SDR gamma. **Resolutions** manages custom modes. |
+| Configure a monitor | Open **System / Settings → Display**. FreeSync and scaling are under **Display options**. **Color and output** jumps to color depth, pixel format, and SDR gamma. **Resolutions** manages custom modes. |
 | Back up graphics or display controls | Open **Export Settings** in **Global Graphics** or **Display → Controls**. **Review Backup** stages compatible changes for Apply. |
 | Check feature status | **Smart Technology** shows the availability and state of features such as Smart Access Memory, FreeSync, AFMF, and FSR upgrades. |
 
@@ -30,7 +30,7 @@ Use **System / Settings → Preferences → Light theme** to switch between the 
 
 **Apply** sends your staged changes to the selected hardware. **Discard** clears the draft and returns the controls to the last driver reading. For manual tuning, RedOverDrive saves recovery values, checks the current driver settings before applying, and verifies the result. **Load Recovery** stages saved manual values for review. **Reset to Factory** asks the driver to reset GPU tuning.
 
-**Auto Tuning** enables the modes reported by AMD ADLX when the selected GPU is already at factory tuning. RedOverDrive saves the readable factory values, waits for the driver to finish, and reads back the active mode and tuning values. Use **Reset to Factory** to return to the original factory settings. If completion is pending, use **Refresh** with that GPU selected to check the driver state. [AMD ADLX Auto Tuning documentation](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/gpu-tuning/iadlxgpuautotuning/)
+**Auto Tuning** enables the modes reported by AMD ADLX when the selected GPU is already at factory tuning. RedOverDrive saves the readable factory values, waits for the driver to finish, and reads back the active mode and tuning values. Use **Reset to Factory** to return to the original factory settings. If completion is pending, use **Refresh** with that GPU selected. RedOverDrive requires two consecutive matching, readable tuning snapshots before confirming completion. If the driver reports the requested mode but its values remain unverified, use **Reset to Factory** when available to restore the saved baseline. Other tuning changes remain blocked until verification succeeds. If the AMD driver session cannot terminate cleanly, close and reopen RedOverDrive to reconnect. [AMD ADLX Auto Tuning documentation](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/gpu-tuning/iadlxgpuautotuning/)
 
 On a system with multiple AMD GPUs, use **Selected GPU** to choose the adapter you want to control. The menu numbers each adapter and shows its type and PCI location when available. RedOverDrive remembers a choice identified by Windows. If that adapter is unavailable, choose an available GPU before editing or applying a preset. [Windows device instance identifiers](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/retrieving-a-device-instance-identifier)
 
@@ -68,22 +68,24 @@ Select **Start Log** in **Performance → Metrics**. RedOverDrive samples the se
 
 ### Restore a settings backup
 
-Backups include the current readable controls for the selected GPU model or identified monitor. Display backups omit gamma and custom modes. Graphics backups omit system-wide controls. After opening a backup, review the staged values and select **Apply**. The driver range, current display signal, and setting dependencies are checked before changes are sent.
+Backups include the current readable controls for the selected GPU model or identified monitor. Display backups omit gamma and custom modes. Graphics backups omit system-wide controls. After opening a backup, review the staged values and select **Apply**. The driver range, current display signal, and setting dependencies are checked before changes are sent. If the driver hides dependent values until a mode is enabled, apply the required settings first, then review the same backup again.
 
 ### Test a pixel format
 
-Select **Display → Color Settings → Output pixel format**. The driver supplies the available formats for the current connection. If the picture looks correct, select **Keep Format** within 15 seconds. Select **Revert Format** to restore the previous format sooner. RedOverDrive attempts to restore it automatically if the preview expires or readback fails, and reports whether the original signal was verified. The app must remain running until restoration finishes.
+Select **Display → Color and output → Output pixel format**. The driver supplies the available formats for the current connection. If the picture looks correct, select **Keep Format** within 15 seconds. Select **Revert Format** to restore the previous format sooner. RedOverDrive attempts to restore it automatically if the preview expires or readback fails, and reports whether the original signal was verified. The app must remain running until restoration finishes.
 
 ### Change FreeSync on an extended desktop
 
-Open **Display**, select the monitor, change **AMD FreeSync**, then select **Apply**. For an identified HDMI display in a verified extended desktop, RedOverDrive reconnects to the AMD driver during Apply and verifies the setting on that monitor. The status shows the driver's FreeSync setting. Use the monitor's own menu to check its live VRR indicator.
+Open **Display**, select the monitor if there is more than one, change **AMD FreeSync**, then select **Apply**. For an identified HDMI display in a verified extended desktop, RedOverDrive reconnects to the AMD driver during Apply and verifies the setting on that monitor. The status shows the driver's FreeSync setting. Use the monitor's own menu to check its live VRR indicator.
 
 ## Screenshots
+
+Captured on an RX 7800 XT with example game profiles.
 
 <details>
 <summary>Game Library</summary>
 
-![RedOverDrive Game Library with example games, search, scan, profile, launch, and a Display Settings shortcut](docs/screenshots/game-library.png)
+![RedOverDrive Game Library with example games, search, scan, profile, and launch](docs/screenshots/game-library.png)
 
 </details>
 
@@ -111,7 +113,7 @@ Open **Display**, select the monitor, change **AMD FreeSync**, then select **App
 <details>
 <summary>Display</summary>
 
-![RedOverDrive Display settings showing the active signal, FreeSync, scaling, and shortcuts to Color Settings and Resolutions](docs/screenshots/display.png)
+![RedOverDrive Display settings showing the active signal, FreeSync, scaling, and shortcuts to Color and output and Resolutions](docs/screenshots/display.png)
 
 </details>
 

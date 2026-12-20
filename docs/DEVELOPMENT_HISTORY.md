@@ -2,6 +2,25 @@
 
 These notes record internal builds before and after the initial RedOverDrive 0.1 release. Version numbers in the validation sections identify the builds used for testing.
 
+## Changes leading to 0.6
+
+The UI review keeps setting titles stationary during editing, centers simple controls, removes redundant shortcuts and checks compact layouts. Section jumps release the shortcut's focus so the destination stays visible. Game search includes tracked executable paths and reports its filtered count. The documentation screenshots show the revised interface.
+
+Driver and recovery review added the following fixes.
+
+- Display writes require a complete monitor enumeration and reverify the selected target, owner GPU, and previously known Windows target identity.
+- System telemetry can still be read when GPU metric sampling fails.
+- Automatic game graphics restoration waits until popup menus and modal UI finish before changing the driver.
+- Backups identify temporarily unreadable dependent values and guide a second review after applying required parent settings.
+- Loading a fan recovery profile stages only changed points. Reverting the changed point clears the draft.
+- Steam scans support both current and legacy library-folder formats and report unreadable, malformed, or truncated discovery. Full libraries report their capacity limit.
+
+Independent driver and persistence reviews found no blocking issue in the implemented changes. All ten Release CTest suites passed, then focused profile and transaction checks passed again after adding legacy Steam discovery. Compact game-profile and theme/navigation checks also passed at simulated 150% and 200% DPI on the final build. An isolated real scan recorded four games without modifying the user's library. The RX 7800 XT read-only driver reports matched on all non-telemetry lines. Live hardware settings were not changed during this audit.
+
+The two SDK lifecycle findings were addressed. Immediate and delayed Auto Tuning callbacks now use the same bounded, two-read verification, including factory status and adapter identity. Incomplete readback preserves the saved factory baseline and permits a verified, explicit factory reset when the mode is confirmed. Both delayed and completed Auto Tuning resets remain pending until two reads match the original factory state. Unexpected termination results quarantine the ADLX runtime and keep disconnected callback objects alive until process exit. The app reports that restarting is required.
+
+Controlled tests exercise late, absent, wrong and unstable readback, missing values and factory status, GPU identity changes, delayed factory restoration, and terminal and nonterminal ADLX result codes. The production executable was checked read-only on the RX 7800 XT, with all 72 non-telemetry report lines matching. No live Auto Tuning or forced actual-driver termination failure was performed. Physical monitor hotplug and mixed-DPI testing remain separate hardware checks. The final version 0.6 Release build passed all ten CTest suites.
+
 ## Changes leading to 0.5
 
 The interface supports a saved light theme and groups related settings into compact cards across graphics, display, and tuning pages. Existing preference formats remain readable. Game metadata edits preserve legacy graphics presets, and failed transactions retain confirmed changes for restoration retries on the original GPU. Chill presets reject a minimum above the maximum when edited.

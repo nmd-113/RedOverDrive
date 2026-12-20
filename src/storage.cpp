@@ -127,15 +127,24 @@ bool duplicateGame(const Game& game, const std::vector<Game>& games, size_t befo
     });
 }
 
-std::vector<std::string> vdfStrings(const fs::path& file) {
+std::optional<std::vector<std::string>> vdfStrings(const fs::path& file) {
     std::error_code error;
     const auto size = fs::file_size(file, error);
-    if (error || size > 2 * 1024 * 1024) return {};
+    if (error || !size || size > 2 * 1024 * 1024) return {};
     std::ifstream input(file, std::ios::binary);
     std::string source(static_cast<size_t>(size), '\0');
     if (!input.read(source.data(), static_cast<std::streamsize>(source.size()))) return {};
     std::vector<std::string> fields;
+    size_t depth = 0;
+    bool hasBlock = false;
     for (size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            i = source.find('\n', i + 2);
+            if (i == source.npos) break;
+            continue;
+        }
+        if (source[i] == '{') { ++depth; hasBlock = true; continue; }
+        if (source[i] == '}') { if (!depth) return {}; --depth; continue; }
         if (source[i] != '"') continue;
         std::string field;
         for (++i; i < source.size() && source[i] != '"'; ++i) {
@@ -143,8 +152,10 @@ std::vector<std::string> vdfStrings(const fs::path& file) {
                 (source[i + 1] == '\\' || source[i + 1] == '"')) ++i;
             field += source[i];
         }
+        if (i == source.size()) return {};
         fields.push_back(std::move(field));
     }
+    if (fields.empty() || !hasBlock || depth) return {};
     return fields;
 }
 
@@ -359,18 +370,48 @@ GameScanResult scanSteam() {
         return {{}, L"Steam's installation could not be found."};
     if (status != ERROR_SUCCESS)
         return {{}, L"Steam's installation details could not be read.", true};
-    const fs::path main(path);
+    return scanSteamLibraries(fs::path(path));
+}
+
+GameScanResult scanSteamLibraries(const fs::path& main) {
     if (!main.is_absolute()) return {{}, L"Steam's installation path is invalid.", true};
     std::vector<fs::path> libraries{main};
-    const auto fields = vdfStrings(main / L"steamapps" / L"libraryfolders.vdf");
-    for (size_t i = 0; i + 1 < fields.size() && libraries.size() < 64; ++i) {
-        if (fields[i] != "path") continue;
-        fs::path library(widen(fields[i + 1].c_str()));
-        if (library.is_absolute() && std::ranges::find(libraries, library) == libraries.end())
-            libraries.push_back(std::move(library));
+    bool partial = false;
+    const auto config = main / L"steamapps" / L"libraryfolders.vdf";
+    std::error_code configError;
+    const bool configExists = fs::exists(config, configError);
+    if (configError) partial = true;
+    if (configExists) {
+        const auto fields = vdfStrings(config);
+        if (!fields || CompareStringOrdinal(widen(fields->front().c_str()).c_str(), -1, L"libraryfolders", -1, TRUE) != CSTR_EQUAL) {
+            partial = true;
+        } else {
+            const auto addLibrary = [&](const std::string& value) {
+                fs::path library(widen(value.c_str()));
+                if (!library.is_absolute()) { partial = true; return; }
+                if (std::ranges::find(libraries, library) != libraries.end()) return;
+                if (libraries.size() == 64) { partial = true; return; }
+                libraries.push_back(std::move(library));
+            };
+            const bool modern = std::ranges::find(*fields, "path") != fields->end();
+            if (modern) {
+                for (size_t i = 1; i < fields->size(); ++i) {
+                    if ((*fields)[i] != "path") continue;
+                    if (++i == fields->size()) { partial = true; break; }
+                    addLibrary((*fields)[i]);
+                }
+            } else {
+                // Older Steam builds stored numeric library keys directly beside their paths.
+                for (size_t i = 1; i + 1 < fields->size(); i += 2) {
+                    const auto& key = (*fields)[i];
+                    if (!key.empty() && key.find_first_not_of("0123456789") == key.npos)
+                        addLibrary((*fields)[i + 1]);
+                }
+                if (fields->size() % 2 == 0) partial = true;
+            }
+        }
     }
     std::vector<Game> games;
-    bool partial = false;
     bool scanned = false;
     for (const auto& library : libraries) {
         std::error_code error;
@@ -382,9 +423,10 @@ GameScanResult scanSteam() {
             const auto filename = item->path().filename().wstring();
             if (!filename.starts_with(L"appmanifest_") || !filename.ends_with(L".acf")) continue;
             const auto manifest = vdfStrings(item->path());
-            const auto id = vdfValue(manifest, "appid");
-            auto name = vdfValue(manifest, "name");
-            const fs::path install(vdfValue(manifest, "installdir"));
+            if (!manifest) { partial = true; continue; }
+            const auto id = vdfValue(*manifest, "appid");
+            auto name = vdfValue(*manifest, "name");
+            const fs::path install(vdfValue(*manifest, "installdir"));
             if (steamId(id) && id != steamCommonRedistributables && !name.empty() && !install.empty() && install == install.filename() &&
                 install != L"." && install != L".." && filename == L"appmanifest_" + id + L".acf" &&
                 fs::is_directory(steamApps / L"common" / install, error) &&
@@ -392,11 +434,11 @@ GameScanResult scanSteam() {
                 games.push_back({std::move(name), id, L"", 0, true});
             if (error) { partial = true; error.clear(); }
         }
-        if (error) partial = true;
+        if (error || item != end) partial = true;
     }
     std::ranges::sort(games, {}, &Game::name);
     if (!scanned) return {{}, L"No Steam library could be scanned.", true};
-    return {std::move(games), partial ? L"Some Steam library entries were inaccessible." : L"", partial};
+    return {std::move(games), partial ? L"Some Steam library entries could not be scanned." : L"", partial};
 }
 
 GameScanResult scanInstalledGames() {
@@ -408,10 +450,10 @@ GameScanResult scanInstalledGames() {
         scanEpicManifests(programData / L"Epic" / L"EpicGamesLauncher" / L"Data" / L"Manifests", partial);
     bool gogPartial = false;
     auto gog = scanGogGames(gogPartial);
-    result.partial = result.partial || partial || gogPartial;
-    if (result.partial) result.diagnostic = L"Some launcher entries could not be read.";
-    mergeDiscoveredGames(result.games, std::move(epic));
-    mergeDiscoveredGames(result.games, std::move(gog));
+    const auto epicChanges = mergeDiscoveredGames(result.games, std::move(epic));
+    const auto gogChanges = mergeDiscoveredGames(result.games, std::move(gog));
+    result.partial = result.partial || partial || gogPartial || epicChanges.skippedAtCapacity || gogChanges.skippedAtCapacity;
+    if (result.partial) result.diagnostic = L"Some launcher entries could not be scanned or added.";
     std::ranges::sort(result.games, {}, &Game::name);
     return result;
 }
@@ -422,7 +464,7 @@ GameScanChanges mergeDiscoveredGames(std::vector<Game>& library, std::vector<Gam
         if (!validGame(game) || std::ranges::any_of(library, [&](const Game& row) { return sameGameTarget(game, row); })) continue;
         const auto existing = std::ranges::find_if(library, [&](const Game& row) { return sameStoreGame(game, row); });
         if (existing == library.end()) {
-            if (library.size() >= 1000) continue;
+            if (library.size() >= 1000) { ++changes.skippedAtCapacity; continue; }
             library.push_back(std::move(game));
             ++changes.added;
         } else {

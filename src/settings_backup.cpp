@@ -103,6 +103,18 @@ SettingsRestorePreview previewSettingsRestore(const Snapshot& snapshot, Group gr
     }
     for (const auto& [key, value] : backup.values) {
         const auto field = std::ranges::find(snapshot.fields, key, &Field::key);
+        if (field != snapshot.fields.end() && field->group == group && !field->readOnly && !field->systemWide &&
+            !field->value && field->readAfterParentChange && !field->dependency.parent.empty()) {
+            const auto parent = std::ranges::find(snapshot.fields, field->dependency.parent, &Field::key);
+            const auto wanted = backup.values.find(field->dependency.parent);
+            if (parent != snapshot.fields.end() && canBackUp(*parent, group) &&
+                !field->dependency.allows(parent->value) && wanted != backup.values.end() &&
+                parent->accepts(wanted->second) && field->dependency.allows(wanted->second)) {
+                // A fresh read after enabling the parent is required to obtain a safe baseline.
+                ++preview.deferred;
+                continue;
+            }
+        }
         if (field == snapshot.fields.end() || !canBackUp(*field, group) || !field->accepts(value)) {
             ++preview.unavailable;
             continue;

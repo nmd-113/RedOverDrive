@@ -13,7 +13,7 @@ struct SettingsBackup {
 
 struct SettingsRestorePreview {
     std::map<std::wstring, std::wstring> draft;
-    size_t inactive{}, unavailable{};
+    size_t inactive{}, unavailable{}, deferred{};
     std::wstring error;
 };
 

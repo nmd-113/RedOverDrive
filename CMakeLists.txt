@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RedOverDrive VERSION 0.5 LANGUAGES CXX RC)
+project(RedOverDrive VERSION 0.6 LANGUAGES CXX RC)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Use the MSVC x64 toolchain.")
@@ -46,6 +46,7 @@ option(REDOVERDRIVE_UI_TESTS "Build and run simulated-driver tests on an interac
 if(BUILD_TESTING)
     add_executable(RedOverDriveChecks tests/checks.cpp src/storage.cpp src/launcher_scan.cpp src/settings_backup.cpp)
     target_include_directories(RedOverDriveChecks PRIVATE "${APP_RESOURCE_DIR}")
+    target_include_directories(RedOverDriveChecks SYSTEM PRIVATE "${ADLX_SDK_ROOT}/SDK/Include")
     target_compile_features(RedOverDriveChecks PRIVATE cxx_std_20)
     target_compile_definitions(RedOverDriveChecks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
     target_compile_options(RedOverDriveChecks PRIVATE /W4 /utf-8 /EHsc /permissive-)

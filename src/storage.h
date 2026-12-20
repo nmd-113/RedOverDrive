@@ -57,7 +57,7 @@ struct GameScanResult {
 };
 
 struct GameScanChanges {
-    size_t added{}, relocated{};
+    size_t added{}, relocated{}, skippedAtCapacity{};
 };
 
 inline constexpr std::wstring_view steamCommonRedistributables = L"228980";
@@ -73,6 +73,7 @@ std::vector<Game> readLibrary(const fs::path& file, bool* unreadable = nullptr);
 bool writeLibrary(const fs::path& file, const std::vector<Game>& games);
 bool validEpicId(std::wstring_view id);
 GameScanResult scanSteam();
+GameScanResult scanSteamLibraries(const fs::path& main);
 GameScanResult scanInstalledGames();
 GameScanChanges mergeDiscoveredGames(std::vector<Game>& library, std::vector<Game> discovered);
 std::optional<Profile> readProfile(const fs::path& file);
